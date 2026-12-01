@@ -1,0 +1,73 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const report = require('../src/report');
+const { fakeFetch } = require('./helpers');
+
+const base = { receiverUrl: 'https://report.example.com', customerGuid: 'acct', accessKey: 'key', message: { a: 1 } };
+
+test('discoverReceiver reads event-receiver-http', async () => {
+  const f = fakeFetch();
+  assert.equal(await report.discoverReceiver('api.example.com', f, 1000), 'https://report.example.com');
+  assert.equal(f.calls[0].url, 'https://api.example.com/api/v1/servicediscovery');
+});
+
+test('send posts to the monitored units endpoint with the key in a header', async () => {
+  const f = fakeFetch([200]);
+  const res = await report.send(Object.assign({ fetchImpl: f }, base));
+  assert.deepEqual(res, { ok: true, status: 200, stop: false });
+  const [p] = f.posts();
+  assert.equal(p.url, 'https://report.example.com/cloud/v1/monitoredUnits?customerGUID=acct');
+  assert.equal(p.headers['X-API-KEY'], 'key');
+  assert.deepEqual(p.body, { a: 1 });
+});
+
+test('send retries once after an error', async () => {
+  const f = fakeFetch([503, 200]);
+  const res = await report.send(Object.assign({ fetchImpl: f }, base));
+  assert.equal(res.ok, true);
+  assert.equal(f.posts().length, 2);
+});
+
+test('send gives up after one retry and never throws', async () => {
+  const f = fakeFetch(['throw']);
+  const res = await report.send(Object.assign({ fetchImpl: f }, base));
+  assert.equal(res.ok, false);
+  assert.equal(f.posts().length, 2);
+});
+
+for (const status of [401, 402, 403]) {
+  test(`send stops at once on ${status}`, async () => {
+    const f = fakeFetch([status]);
+    const res = await report.send(Object.assign({ fetchImpl: f }, base));
+    assert.equal(res.stop, true);
+    assert.equal(f.posts().length, 1);
+  });
+}
+
+test('send respects the time limit', async () => {
+  const slow = async (url, opts) => new Promise((resolve, reject) => {
+    opts.signal.addEventListener('abort', () => reject(opts.signal.reason));
+  });
+  const t0 = Date.now();
+  const res = await report.send(Object.assign({ fetchImpl: slow, timeLimitMs: 200 }, base));
+  assert.equal(res.ok, false);
+  assert.ok(Date.now() - t0 < 1500);
+});
+
+test('launch and report entries match the contract shape', () => {
+  const ci = { provider: 'github', github: { runId: 1 } };
+  const launch = report.launchEntry({ reason: 'starting', unitId: 'u', launchedAt: 't', action: { version: 'v0.1.0' }, ci });
+  assert.deepEqual(launch, {
+    type: 'launch', reason: 'starting', unit: { kind: 'host-job', id: 'u' }, launchedAt: 't', action: { version: 'v0.1.0' }, ci,
+  });
+  const rep = report.reportEntry({ unitId: 'u', reportedAt: 't', action: { version: 'v0.1.0', ref: 'abc' }, sensor: { state: 'exited', exitCode: 2, reason: 'sensor-exited' }, ci });
+  assert.deepEqual(rep.sensor, { state: 'exited', exitCode: 2, reason: 'sensor-exited' });
+  assert.equal(rep.type, 'report');
+  assert.equal(rep.reason, 'job-end');
+  const env = report.envelope({ actionVersion: 'v0.1.0', stepStartedAt: 's', node: 'n', now: 'x', entry: launch });
+  assert.equal(env.sender, 'action');
+  assert.equal(env.intervalSeconds, 0);
+  assert.equal(env.schemaVersion, 1);
+  assert.equal(env.clusterName, undefined);
+});

@@ -1,0 +1,65 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const identity = require('../src/identity');
+const { jobEnv } = require('./helpers');
+
+test('readCiIdentity maps the job environment to the ci block', () => {
+  const ci = identity.readCiIdentity(jobEnv(), '555');
+  assert.deepEqual(ci, {
+    provider: 'github',
+    github: {
+      repositoryId: 123456,
+      runId: 9912,
+      attempt: 1,
+      runnerName: 'GitHub Actions 1000000001',
+      checkRunId: 555,
+      job: 'build',
+      repository: 'example-org/example-repo',
+      workflowRef: 'example-org/example-repo/.github/workflows/ci.yml@refs/heads/main',
+      eventName: 'push',
+      ref: 'refs/heads/main',
+      sha: '89abcdef0123456789abcdef0123456789abcdef',
+      actorId: 1001,
+      runnerEnvironment: 'github-hosted',
+    },
+  });
+});
+
+test('readCiIdentity leaves out absent and non-numeric values', () => {
+  const ci = identity.readCiIdentity({ GITHUB_RUN_ID: 'abc', RUNNER_NAME: '' }, '');
+  assert.deepEqual(ci, { provider: 'github', github: {} });
+});
+
+test('keyOnly keeps only the join key', () => {
+  const ci = identity.keyOnly(identity.readCiIdentity(jobEnv(), '555'));
+  assert.deepEqual(Object.keys(ci.github), ['repositoryId', 'runId', 'attempt', 'runnerName', 'checkRunId']);
+});
+
+test('makeUnitId follows contract section 16.2', () => {
+  const ci = identity.readCiIdentity(jobEnv());
+  assert.equal(
+    identity.makeUnitId(ci, '3f9a0c1d2b4e5f60'),
+    'github:123456:9912:1:GitHub Actions 1000000001:3f9a0c1d2b4e5f60',
+  );
+  const random = identity.makeUnitId(ci);
+  assert.match(random, /^github:123456:9912:1:GitHub Actions 1000000001:[0-9a-f]{16}$/);
+  assert.notEqual(random, identity.makeUnitId(ci));
+});
+
+test('detectRunner accepts a GitHub-hosted Linux runner', () => {
+  assert.deepEqual(identity.detectRunner(jobEnv(), { platform: 'linux' }), { supported: true });
+});
+
+test('detectRunner skips Windows, macOS and self-hosted runners', () => {
+  assert.equal(identity.detectRunner(jobEnv({ RUNNER_OS: 'Windows' }), { platform: 'win32' }).supported, false);
+  assert.equal(identity.detectRunner(jobEnv({ RUNNER_OS: 'macOS' }), { platform: 'darwin' }).supported, false);
+  const self = identity.detectRunner(jobEnv({ RUNNER_ENVIRONMENT: 'self-hosted' }), { platform: 'linux' });
+  assert.equal(self.supported, false);
+  assert.match(self.detail, /self-hosted/);
+});
+
+test('normaliseArch', () => {
+  assert.equal(identity.normaliseArch('X64'), 'x64');
+  assert.equal(identity.normaliseArch(undefined, 'aarch64'), 'arm64');
+});

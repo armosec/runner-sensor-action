@@ -1,0 +1,33 @@
+name: ci
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  unit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: node --test test/
+  # The action with no credential must pass the job and start nothing
+  # (fail open, fork pull request case). Real sensor runs live in the
+  # private test repo, which holds the test builds of the agent.
+  no-credential:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - id: sensor
+        uses: ./
+      - name: Check that nothing started
+        env:
+          STATE: ${{ steps.sensor.outputs.sensor-state }}
+        run: |
+          test "$STATE" = "not-launched"
+          test -z "$(docker ps -q --filter name=armo-sensor)"

@@ -1,0 +1,47 @@
+name: ARMO runner sensor
+description: Starts the ARMO runtime sensor on a GitHub-hosted Linux runner. Add it as the first step of a job. It never fails the job.
+author: ARMO
+inputs:
+  account-id:
+    description: ARMO account ID (customer GUID). Store it as a secret.
+    required: false
+  access-key:
+    description: ARMO agent access key. Store it as a secret. Use the limited agent key.
+    required: false
+  api-url:
+    description: ARMO API host. The action finds the report receiver from it.
+    required: false
+    default: api.armosec.io
+  sensor-image:
+    description: Sensor image, pinned by digest (<image>@sha256:<digest>).
+    required: false
+    default: ''
+  sensor-image-archive:
+    description: Path to a sensor image archive (docker save output, gzip allowed). For test builds. Used instead of sensor-image.
+    required: false
+    default: ''
+  check-run-id:
+    description: "The job's check run ID. Pass ${{ job.check_run_id }}. It makes the join to the job exact."
+    required: false
+    default: ''
+  enabled:
+    description: Set to false to turn the sensor off for this job. The action still reports that the step ran.
+    required: false
+    default: 'true'
+  wait-for-ready:
+    description: Wait until the sensor is ready before the next step starts. Steps before that are not monitored.
+    required: false
+    default: 'true'
+  start-timeout-seconds:
+    description: Longest wait for the sensor to be ready. After it, the job continues and the sensor keeps starting.
+    required: false
+    default: '60'
+outputs:
+  unit-id:
+    description: The ID of this job's monitored unit.
+  sensor-state:
+    description: "running, exited, never-started or not-launched."
+runs:
+  using: node24
+  main: src/main.js
+  post: src/post.js

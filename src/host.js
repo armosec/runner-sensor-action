@@ -100,7 +100,9 @@ function mirrorScript() {
   return [
     'D="$1"',
     'while :; do',
-    `  systemctl show ${UNIT} -p ActiveState -p SubState -p NRestarts -p MainPID -p ExecMainStatus -p ExecMainCode > "$D/unit.tmp" 2>/dev/null && mv -f "$D/unit.tmp" "$D/unit.state"`,
+    // ExecMainStartTimestampMonotonic: when the current agent process started
+    // (after a restart: the restart time), in microseconds since boot.
+    `  systemctl show ${UNIT} -p ActiveState -p SubState -p NRestarts -p MainPID -p ExecMainStatus -p ExecMainCode -p ExecMainStartTimestampMonotonic > "$D/unit.tmp" 2>/dev/null && echo "UptimeUs=$(awk '{printf "%d", $1*1000000}' /proc/uptime)" >> "$D/unit.tmp" && echo "NowMs=$(date +%s%3N)" >> "$D/unit.tmp" && mv -f "$D/unit.tmp" "$D/unit.state"`,
     `  if [ -f ${RUN_DIR}/status.json ]; then cp -f ${RUN_DIR}/status.json "$D/status.tmp" && mv -f "$D/status.tmp" "$D/status.json"; fi`,
     `  if [ ! -f "$D/log-ready" ] && grep -qF ${shq(READY_LINE)} ${LOG_FILE} 2>/dev/null; then : > "$D/log-ready"; fi`,
     '  sleep 0.5',
@@ -357,10 +359,20 @@ function readUnitState(dir, fsx) {
       const i = line.indexOf('=');
       if (i > 0) out[line.slice(0, i)] = line.slice(i + 1).trim();
     }
+    const restarts = Number(out.NRestarts) || 0;
+    // Wall-clock time of the current process start = now - (uptime - start).
+    let lastRestartAt;
+    const startUs = Number(out.ExecMainStartTimestampMonotonic);
+    const upUs = Number(out.UptimeUs);
+    const nowMs = Number(out.NowMs);
+    if (restarts > 0 && startUs > 0 && upUs > 0 && nowMs > 0) {
+      lastRestartAt = new Date(nowMs - Math.round((upUs - startUs) / 1000)).toISOString();
+    }
     return {
       active: out.ActiveState === 'active',
       state: out.ActiveState,
-      restarts: Number(out.NRestarts) || 0,
+      restarts,
+      lastRestartAt,
       exitStatus: out.ExecMainStatus === undefined ? undefined : Number(out.ExecMainStatus),
     };
   } catch (err) {

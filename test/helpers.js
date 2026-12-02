@@ -104,7 +104,9 @@ function makePackage(format, files, extra) {
 // What the host units write into the work folder.
 function hostWrites(workDir, { active = true, restarts = 0, exitStatus = 0, ready = 'log', status } = {}) {
   fs.mkdirSync(workDir, { recursive: true });
-  fs.writeFileSync(path.join(workDir, 'unit.state'), `ActiveState=${active ? 'active' : 'failed'}\nSubState=${active ? 'running' : 'failed'}\nNRestarts=${restarts}\nMainPID=4242\nExecMainStatus=${exitStatus}\n`);
+  // Boot 100 s ago; the current agent process started 40 s after boot;
+  // NowMs = 2026-12-02T10:00:00Z, so the last restart was at 09:59:00Z.
+  fs.writeFileSync(path.join(workDir, 'unit.state'), `ActiveState=${active ? 'active' : 'failed'}\nSubState=${active ? 'running' : 'failed'}\nNRestarts=${restarts}\nMainPID=4242\nExecMainStatus=${exitStatus}\nExecMainStartTimestampMonotonic=40000000\nUptimeUs=100000000\nNowMs=${Date.parse('2026-12-02T10:00:00Z')}\n`);
   if (ready === 'log') fs.writeFileSync(path.join(workDir, 'log-ready'), '');
   if (status) fs.writeFileSync(path.join(workDir, 'status.json'), JSON.stringify(status));
 }

@@ -83,7 +83,8 @@ test('a restart is reported: warning in main, restarts in the report and the sum
   await runMain(deps(env, f, { exec }));
   await runPost({ env: postEnv(env), fetchImpl: f, exec });
   assert.deepEqual(f.posts()[1].body.entries[0].sensor.restarts, 2);
-  assert.match(fs.readFileSync(env.GITHUB_STEP_SUMMARY, 'utf8'), /restarted 2 time/);
+  assert.equal(f.posts()[1].body.entries[0].sensor.lastRestartAt, '2026-12-02T09:59:00.000Z');
+  assert.match(fs.readFileSync(env.GITHUB_STEP_SUMMARY, 'utf8'), /restarted 2 time\(s\), the last one at 2026-12-02T09:59:00.000Z/);
 });
 
 test('sensor stopped before the job end: exited with its status', async () => {

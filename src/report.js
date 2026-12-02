@@ -46,6 +46,7 @@ function reportEntry({ unitId, reportedAt, action, sensor, ci }) {
   if (sensor.lastStatusAt) s.lastStatusAt = sensor.lastStatusAt;
   // Additive (plan 23.14, proposal 3): the unit restarted during the job.
   if (sensor.restarts > 0) s.restarts = sensor.restarts;
+  if (sensor.lastRestartAt) s.lastRestartAt = sensor.lastRestartAt;
   return {
     type: 'report',
     reason: 'job-end',

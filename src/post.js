@@ -36,7 +36,11 @@ function sensorState(launch, savedReason, found) {
   const unit = found.unit;
   if (!unit) return { state: 'never-started', reason: savedReason || 'unknown' };
   const st = found.status || {};
-  const withRestarts = (s) => (unit.restarts > 0 ? Object.assign(s, { restarts: unit.restarts }) : s);
+  // A restart is the only on-runner sign that something killed the agent
+  // (the agent raises no alert when it is killed): report count and time.
+  const withRestarts = (s) => (unit.restarts > 0
+    ? Object.assign(s, { restarts: unit.restarts }, unit.lastRestartAt ? { lastRestartAt: unit.lastRestartAt } : {})
+    : s);
   if (unit.active && (st.state === 'ready' || found.wasReady || found.logReady)) {
     return withRestarts({ state: 'running', lastStatusAt: st.updatedAt || ctx.nowIso() });
   }
@@ -60,7 +64,8 @@ function summaryFor(s) {
     lines.push(`:warning: Monitoring stopped early: the sensor stopped before the job ended${code} (\`${s.reason}\`). The job result is not changed.`);
   }
   if (s.restarts > 0) {
-    lines.push(`:warning: The sensor restarted ${s.restarts} time(s). Each restart is a short gap in monitoring.`);
+    const when = s.lastRestartAt ? `, the last one at ${s.lastRestartAt}` : '';
+    lines.push(`:warning: The sensor stopped and restarted ${s.restarts} time(s)${when}. Something may have killed it. Each restart is a short gap in monitoring.`);
   }
   return lines.length ? `### ARMO protection\n\n${lines.join('\n\n')}\n` : undefined;
 }

@@ -120,8 +120,8 @@ async function runPost(deps) {
       }
       // Delete the container and the key file (design D8).
       const cleaned = await sensor.cleanup(api, Math.min(2000, left()));
-      // Warn only when a container (and so a key file) surely exists.
-      if (!cleaned.key && found.exists === true) gh.warning('ARMO: the key file could not be deleted.');
+      // Warn only when the main step got as far as creating the container.
+      if (!cleaned.key && gh.getState('container-created', env) === 'true') gh.warning('ARMO: the key file could not be deleted.');
     }
   }
 

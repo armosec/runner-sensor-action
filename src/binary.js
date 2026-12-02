@@ -55,8 +55,8 @@ function readVersions(file) {
   }
 }
 
-function sudoOk(exec) {
-  const r = (exec || defaultExec)('sudo', ['-n', 'true'], { timeoutMs: 5000 });
+function sudoOk(exec, timeoutMs) {
+  const r = (exec || defaultExec)('sudo', ['-n', 'true'], { timeoutMs: Math.min(5000, timeoutMs || 5000) });
   return r.status === 0;
 }
 
@@ -82,10 +82,10 @@ async function download(artifact, dir, fetchImpl, timeoutMs) {
 }
 
 // A root-only file written through stdin, so the content is never an argument.
-function writeRootFile(exec, file, content, mode) {
+function writeRootFile(exec, file, content, mode, timeoutMs) {
   return exec('sudo', ['-n', 'sh', '-c', 'umask 077 && mkdir -p "$(dirname "$1")" && cat > "$1" && chmod "$2" "$1"', 'sh', file, mode], {
     input: content,
-    timeoutMs: 10000,
+    timeoutMs: timeoutMs || 10000,
   });
 }
 
@@ -103,17 +103,31 @@ function envFile(env) {
 // Unpacks and installs the package, writes the key and env files, starts the
 // agent detached (setsid, so the runner cleanup does not kill it).
 // Returns { ok, pid } or { ok: false, reason, detail }.
-function start({ file, env, accessKey, workDir }, exec) {
+// Every call gets only the time left before deadlineAt (design D6): spawnSync
+// blocks the event loop, so the watchdog cannot fire during a call.
+function start({ file, env, accessKey, workDir, deadlineAt, now }, exec) {
   const run = exec || defaultExec;
+  const clock = now || Date.now;
+  const end = deadlineAt || clock() + 60000;
+  const t = (ms) => Math.max(1000, Math.min(ms, end - clock()));
   const fail = (reason, detail) => ({ ok: false, reason, detail });
-  const dir = path.join(workDir, 'sensor-bin');
-  fs.mkdirSync(dir, { recursive: true });
-  let r = run('tar', ['-xzf', file, '-C', dir], { timeoutMs: 60000 });
+  // A new folder per start, so nothing from an earlier step is reused.
+  const dir = fs.mkdtempSync(path.join(workDir, 'sensor-bin-'));
+  let r = run('tar', ['--no-same-owner', '-xzf', file, '-C', dir], { timeoutMs: t(60000) });
   if (r.status !== 0) return fail('binary-download-failed', `unpack: ${firstLine(r.stderr)}`);
   for (const f of ['host-agent', 'config.json', 'ig-config.yaml']) {
-    if (!fs.existsSync(path.join(dir, f))) return fail('binary-download-failed', `the package has no ${f}`);
+    let st;
+    try {
+      st = fs.lstatSync(path.join(dir, f));
+    } catch (err) {
+      return fail('binary-download-failed', `the package has no ${f}`);
+    }
+    // A link could point the install at any file of the runner.
+    if (!st.isFile()) return fail('binary-download-failed', `${f} in the package is not a regular file`);
   }
   const steps = [
+    // Files of an earlier start in the same job would look like a ready agent.
+    ['rm', '-f', PID_FILE, STATUS_FILE],
     ['install', '-D', '-m', '0755', path.join(dir, 'host-agent'), BIN],
     ['install', '-D', '-m', '0644', path.join(dir, 'config.json'), `${CONFIG_DIR}/config.json`],
     ['install', '-D', '-m', '0644', path.join(dir, 'ig-config.yaml'), '/root/.ig/config.yaml'],
@@ -121,19 +135,19 @@ function start({ file, env, accessKey, workDir }, exec) {
     ['install', '-d', '-m', '0700', KEY_DIR],
   ];
   for (const s of steps) {
-    r = run('sudo', ['-n', ...s], { timeoutMs: 15000 });
+    r = run('sudo', ['-n', ...s], { timeoutMs: t(15000) });
     if (r.status !== 0) return fail('unknown', `${s[0]} ${s[s.length - 1]}: ${firstLine(r.stderr)}`);
   }
-  r = writeRootFile(run, KEY_FILE, accessKey, '0400');
+  r = writeRootFile(run, KEY_FILE, accessKey, '0400', t(10000));
   if (r.status !== 0) return fail('unknown', `key file: ${firstLine(r.stderr)}`);
   const agentEnv = Object.assign({ CONFIG_DIR, QUEUE_DIR }, env);
-  r = writeRootFile(run, ENV_FILE, envFile(agentEnv), '0400');
+  r = writeRootFile(run, ENV_FILE, envFile(agentEnv), '0400', t(10000));
   if (r.status !== 0) return fail('unknown', `env file: ${firstLine(r.stderr)}`);
   // sudo resets the environment; the agent gets only the env file. The shell
   // writes its PID (world-readable, so the steps can read it), then becomes
   // the agent (exec), so the PID is the agent's. The log is root-only.
   const script = `set -a; . ${ENV_FILE}; set +a; umask 022; echo $$ > ${PID_FILE}; umask 077; exec ${BIN} >> ${LOG_FILE} 2>&1 < /dev/null`;
-  r = run('sudo', ['-n', 'setsid', '-f', 'sh', '-c', script], { timeoutMs: 15000 });
+  r = run('sudo', ['-n', 'setsid', '-f', 'sh', '-c', script], { timeoutMs: t(15000) });
   if (r.status !== 0) return fail('unknown', `start: ${firstLine(r.stderr)}`);
   return { ok: true };
 }
@@ -148,8 +162,15 @@ function readPid(fsx) {
   }
 }
 
+// The PID runs and is the agent, not a later process that reused the number.
 function alive(pid, fsx) {
-  return Boolean(pid) && (fsx || fs).existsSync(`/proc/${pid}`);
+  const f = fsx || fs;
+  if (!pid || !f.existsSync(`/proc/${pid}`)) return false;
+  try {
+    return String(f.readFileSync(`/proc/${pid}/comm`, 'utf8')).trim() === 'host-agent';
+  } catch (err) {
+    return false;
+  }
 }
 
 function readStatus(fsx) {
@@ -160,8 +181,8 @@ function readStatus(fsx) {
   }
 }
 
-function logContains(pattern, exec) {
-  const r = (exec || defaultExec)('sudo', ['-n', 'grep', '-qF', pattern, LOG_FILE], { timeoutMs: 5000 });
+function logContains(pattern, exec, timeoutMs) {
+  const r = (exec || defaultExec)('sudo', ['-n', 'grep', '-qF', pattern, LOG_FILE], { timeoutMs: Math.min(5000, timeoutMs || 5000) });
   return r.status === 0;
 }
 
@@ -181,7 +202,9 @@ async function waitReady({ deadlineAt, pattern, pollMs }, exec, fsx, nowFn) {
       if (status && status.state === 'error') {
         return { ready: false, reason: status.error === 'probes-failed' ? 'probes-failed' : 'unknown', waitedMs: now() - start };
       }
-      if (status === ABSENT && logContains(pattern || DEFAULT_READY_PATTERN, exec)) return { ready: true, waitedMs: now() - start };
+      if (status === ABSENT && logContains(pattern || DEFAULT_READY_PATTERN, exec, Math.max(1000, deadlineAt - now()))) {
+        return { ready: true, waitedMs: now() - start };
+      }
     }
     if (now() >= deadlineAt) return { ready: false, reason: 'start-timeout', waitedMs: now() - start };
     await sleep(Math.min(poll, Math.max(0, deadlineAt - now())));

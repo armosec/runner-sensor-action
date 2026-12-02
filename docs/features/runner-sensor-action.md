@@ -116,6 +116,9 @@ sensor does not start and nothing more is sent. Logs show only error codes (`err
 
 - No binary package is published yet (`sensor-artifact.json` has no binary entry), so plain jobs
   use the image until the sensor stream ships one.
+- When the binary is chosen and its download or start fails, the action does not try the image
+  next. The job shows "not protected" with the reason. A second try would spend the start-up
+  deadline twice.
 - The agent's key file, status file and job-end signal need runner mode in the agent. Until then
   the test workflow uses `key-in-env`, readiness comes from the log line, and `SIGUSR1` stops the
   agent without a flush.

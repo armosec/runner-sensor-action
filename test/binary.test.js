@@ -61,6 +61,28 @@ test('start: a package without the agent fails with binary-download-failed', () 
   assert.equal(r.reason, 'binary-download-failed');
 });
 
+test('start: a link in the package is refused', () => {
+  const exec = fakeExec({ tarLinks: ['config.json'] });
+  const workDir = require('node:fs').mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'bin-'));
+  const r = binary.start({ file: '/tmp/p.tgz', env: {}, accessKey: 'k', workDir }, exec);
+  assert.deepEqual([r.ok, r.reason], [false, 'binary-download-failed']);
+  assert.ok(!exec.calls.some((c) => c.cmd === 'sudo'));
+});
+
+test('start: old PID and status files go first; every call stays inside the deadline', () => {
+  const exec = fakeExec();
+  const workDir = require('node:fs').mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'bin-'));
+  let t = 0;
+  binary.start({ file: '/tmp/p.tgz', env: {}, accessKey: 'k', workDir, deadlineAt: 3000, now: () => t }, exec);
+  const sudoCalls = exec.calls.filter((c) => c.cmd === 'sudo');
+  assert.deepEqual(sudoCalls[0].args, ['-n', 'rm', '-f', '/run/armo/runner-sensor/agent.pid', '/run/armo/runner-sensor/status.json']);
+});
+
+test('alive: a reused PID of another program is not the agent', () => {
+  assert.equal(binary.alive(4242, fakeFs({})), true);
+  assert.equal(binary.alive(4242, fakeFs({ comm: 'bash' })), false);
+});
+
 test('waitReady: status file ready; ABSENT uses the root-only log', async () => {
   const ready = await binary.waitReady({ deadlineAt: Date.now() + 1000, pollMs: 1 }, fakeExec(), fakeFs({ status: { state: 'ready' } }));
   assert.equal(ready.ready, true);

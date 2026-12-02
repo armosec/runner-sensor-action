@@ -81,7 +81,11 @@ async function runMain(deps) {
 
   const apiUrl = gh.getInput('api-url', env) || 'api.armosec.io';
   const enabled = gh.getBooleanInput('enabled', true, env);
-  const delivery = (gh.getInput('delivery', env) || 'auto').toLowerCase();
+  let delivery = (gh.getInput('delivery', env) || 'auto').toLowerCase();
+  if (!['auto', 'image', 'binary'].includes(delivery)) {
+    gh.warning(`delivery "${delivery}" is not auto, image or binary. The action uses auto.`);
+    delivery = 'auto';
+  }
   const timeoutSec = startTimeout(gh.getInput('start-timeout', env));
   const deadlineAt = startedMs + timeoutSec * 1000;
   const left = () => Math.max(1000, deadlineAt - d.now());
@@ -188,9 +192,9 @@ async function runMain(deps) {
     mode = 'image';
   } else if (delivery === 'binary') {
     if (!artifact) return fail('binary-download-failed', 'no binary package is pinned for this action release');
-    if (!binary.sudoOk(d.exec)) return fail('unknown', 'sudo is not allowed on this runner');
+    if (!binary.sudoOk(d.exec, left())) return fail('unknown', 'sudo is not allowed on this runner');
     mode = 'binary';
-  } else if (artifact && binary.sudoOk(d.exec)) {
+  } else if (artifact && binary.sudoOk(d.exec, left())) {
     mode = 'binary';
   } else {
     mode = 'image';
@@ -227,7 +231,7 @@ async function runMain(deps) {
     if (!got.ok) return fail(got.reason, got.detail);
     agentEnv.ARMO_SENSOR_REF = artifact.sha256 ? `sha256:${artifact.sha256}` : undefined;
     gh.saveState('sensor-ref', agentEnv.ARMO_SENSOR_REF || '', env);
-    const started = binary.start({ file: got.file, env: agentEnv, accessKey, workDir: env.RUNNER_TEMP || os.tmpdir() }, d.exec);
+    const started = binary.start({ file: got.file, env: agentEnv, accessKey, workDir: env.RUNNER_TEMP || os.tmpdir(), deadlineAt, now: d.now }, d.exec);
     if (!started.ok) return fail(started.reason, started.detail);
     gh.info('ARMO: sensor binary started.');
     ready = await binary.waitReady({ deadlineAt }, d.exec, d.fsx, d.now);
@@ -243,6 +247,8 @@ async function runMain(deps) {
     if (!archive && !image.includes('@sha256:')) {
       gh.warning('sensor-image is not pinned by digest. Pin it as <image>@sha256:<digest>.');
     }
+    // Before the create call: the post step then knows a key volume may exist.
+    gh.saveState('container-created', 'true', env);
     const started = await sensor.startContainer(api, { image: prepared.image, env: agentEnv, accessKey, timeoutMs: left() });
     if (!started.ok) return fail(started.reason, started.detail);
     gh.info(`ARMO: sensor container ${started.containerId} started.`);

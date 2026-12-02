@@ -127,6 +127,10 @@ function fakeExec(opts) {
     if (cmd === 'tar') {
       const dir = args[args.indexOf('-C') + 1];
       for (const f of o.tarFiles || ['host-agent', 'config.json', 'ig-config.yaml']) fs.writeFileSync(path.join(dir, f), 'x');
+      for (const f of o.tarLinks || []) {
+        fs.rmSync(path.join(dir, f), { force: true });
+        fs.symlinkSync('/etc/hostname', path.join(dir, f));
+      }
       return { status: 0, stdout: '', stderr: '' };
     }
     if (args.includes('grep')) return { status: o.grep === undefined ? 0 : o.grep, stdout: '', stderr: '' };
@@ -140,10 +144,11 @@ function fakeExec(opts) {
 
 // A fake file reader for /run/armo/runner-sensor and /proc.
 function fakeFs(opts) {
-  const state = Object.assign({ pid: 4242, alive: true, status: undefined }, opts || {});
+  const state = Object.assign({ pid: 4242, alive: true, status: undefined, comm: 'host-agent' }, opts || {});
   return {
     state,
     readFileSync: (p) => {
+      if (p === `/proc/${state.pid}/comm`) return `${state.comm}\n`;
       if (p.endsWith('agent.pid')) {
         if (!state.pid) throw Object.assign(new Error('no pid'), { code: 'ENOENT' });
         return `${state.pid}\n`;

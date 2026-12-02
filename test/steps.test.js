@@ -7,7 +7,8 @@ const { runMain, startTimeout } = require('../src/main');
 const { runPost } = require('../src/post');
 const { jobEnv, readKv, postEnv, fakeFetch, fakeEngine, statusArchive, json, fakeExec, fakeFs } = require('./helpers');
 
-const hostedVm = { facts: { platform: 'linux' }, dockerSocket: () => '/var/run/docker.sock', inContainer: () => false, randomHex: '0123456789abcdef' };
+// No real sudo and no pinned package in the tests, whatever sensor-artifact.json holds.
+const hostedVm = { facts: { platform: 'linux' }, dockerSocket: () => '/var/run/docker.sock', inContainer: () => false, randomHex: '0123456789abcdef', exec: fakeExec(), versions: {} };
 
 function deps(env, fetchImpl, api, extra) {
   return Object.assign({ env, fetchImpl, api }, hostedVm, extra || {});
@@ -111,10 +112,26 @@ test('the key never appears in the step output', async () => {
   assert.ok(!lines.join('\n').includes('test-key-0001'));
 });
 
-test('delivery: binary is not available yet', async () => {
-  const env = archiveEnv({ INPUT_DELIVERY: 'binary' });
+test('an unknown delivery value acts as auto', async () => {
+  const env = archiveEnv({ INPUT_DELIVERY: 'docker' });
   const r = await runMain(deps(env, fakeFetch([200]), fakeEngine()));
-  assert.equal(r.reason, 'binary-download-failed');
+  assert.equal(r.started, true);
+  assert.equal(readKv(env.GITHUB_STATE)['delivery-mode'], 'image');
+});
+
+test('no Docker: no key-file warning when no container was created', async () => {
+  const env = archiveEnv();
+  const f = fakeFetch([200]);
+  await runMain(deps(env, f, fakeEngine({ 'GET /_ping': 'throw' })));
+  const written = [];
+  const orig = process.stdout.write.bind(process.stdout);
+  process.stdout.write = (chunk, ...rest) => { written.push(String(chunk)); return orig(chunk, ...rest); };
+  try {
+    await runPost({ env: postEnv(env), fetchImpl: f, api: fakeEngine({ 'GET /containers/armo-sensor/json': 'throw', 'DELETE /volumes/': 'throw' }) });
+  } finally {
+    process.stdout.write = orig;
+  }
+  assert.ok(!written.join('').includes('key file could not be deleted'));
 });
 
 test('no network: nothing is sent, the sensor still starts', async () => {

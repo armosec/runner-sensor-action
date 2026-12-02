@@ -27,7 +27,7 @@ test('ping reports a missing socket', async () => {
 test('prepareImage loads an archive and reports the image ID', async () => {
   const api = fakeEngine();
   const r = await sensor.prepareImage(api, { archive: '/tmp/a.tar.gz' });
-  assert.deepEqual(r, { ok: true, image: 'host-agent:test', sensorRef: 'sha256:' + '1'.repeat(64) });
+  assert.deepEqual(r, { ok: true, image: 'host-agent:test', sensorRef: 'sha256:' + '1'.repeat(64), noId: false });
   assert.equal(api.calls[0].opts.file, '/tmp/a.tar.gz');
 });
 
@@ -121,6 +121,24 @@ test('jobEnd sends SIGUSR1 and waits with the flush limit', async () => {
 test('jobEnd: the agent does not exit in time', async () => {
   const r = await sensor.jobEnd(fakeEngine({ 'POST /containers/armo-sensor/wait': 'throw' }), 5000);
   assert.deepEqual([r.signalled, r.exited], [true, false]);
+});
+
+test('jobEnd: 409 means the agent already exited', async () => {
+  const r = await sensor.jobEnd(fakeEngine({ 'POST /containers/armo-sensor/kill': json(409, { message: 'is not running' }) }), 5000);
+  assert.deepEqual([r.signalled, r.exited], [true, true]);
+});
+
+test('readStatus: 404 is ABSENT, other errors are unknown', async () => {
+  assert.equal(await sensor.readStatus(fakeEngine()), sensor.ABSENT);
+  assert.equal(await sensor.readStatus(fakeEngine({ 'GET /containers/armo-sensor/archive': { status: 500, body: Buffer.alloc(0) } })), undefined);
+  assert.equal(await sensor.readStatus(fakeEngine({ 'GET /containers/armo-sensor/archive': 'throw' })), undefined);
+});
+
+test('waitReady: no log fallback when the status file exists but is not readable', async () => {
+  const api = fakeEngine({ 'GET /containers/armo-sensor/archive': { status: 500, body: Buffer.alloc(0) } });
+  const r = await sensor.waitReady(api, { deadlineAt: Date.now() + 30, pollMs: 5 });
+  assert.equal(r.reason, 'start-timeout');
+  assert.ok(!api.calls.some((c) => c.path.includes('/logs')));
 });
 
 test('cleanup removes the container and the key volume', async () => {

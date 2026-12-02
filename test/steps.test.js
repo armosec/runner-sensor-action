@@ -82,6 +82,35 @@ test('no socket at all on a plain VM: docker-missing without an API call', async
   assert.equal(r.reason, 'docker-missing');
 });
 
+test('delivery: image with no socket: docker-missing, no API call', async () => {
+  const r = await runMain(deps(archiveEnv({ INPUT_DELIVERY: 'image' }), fakeFetch([200]), undefined, { dockerSocket: () => '' }));
+  assert.equal(r.reason, 'docker-missing');
+});
+
+test('post: Docker does not answer: state unknown, never "sensor-exited"', async () => {
+  const env = archiveEnv();
+  const f = fakeFetch([200]);
+  await runMain(deps(env, f, fakeEngine()));
+  await runPost({ env: postEnv(env), fetchImpl: f, api: fakeEngine({ 'GET /containers/armo-sensor/json': 'throw' }) });
+  assert.deepEqual(f.posts()[1].body.entries[0].sensor, { state: 'exited', reason: 'unknown' });
+});
+
+test('the key never appears in the step output', async () => {
+  const env = archiveEnv();
+  const f = fakeFetch([200]);
+  const written = [];
+  const orig = process.stdout.write.bind(process.stdout);
+  process.stdout.write = (chunk, ...rest) => { written.push(String(chunk)); return orig(chunk, ...rest); };
+  try {
+    await runMain(deps(env, f, fakeEngine()));
+    await runPost({ env: postEnv(env), fetchImpl: f, api: fakeEngine() });
+  } finally {
+    process.stdout.write = orig;
+  }
+  const lines = written.join('').split('\n').filter((l) => !l.startsWith('::add-mask::'));
+  assert.ok(!lines.join('\n').includes('test-key-0001'));
+});
+
 test('delivery: binary is not available yet', async () => {
   const env = archiveEnv({ INPUT_DELIVERY: 'binary' });
   const r = await runMain(deps(env, fakeFetch([200]), fakeEngine()));

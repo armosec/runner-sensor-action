@@ -70,6 +70,16 @@ function hostOf(url) {
   }
 }
 
+// The checked host name and port only, never the raw input (no user info, path or query).
+function apiHostPort(apiUrl) {
+  try {
+    const u = new URL(/^[a-z]+:\/\//i.test(apiUrl) ? apiUrl : `https://${apiUrl}`);
+    return u.port ? `${u.hostname.toLowerCase()}:${u.port}` : u.hostname.toLowerCase();
+  } catch (err) {
+    return '';
+  }
+}
+
 function apiHostAllowed(apiUrl) {
   const s = String(apiUrl || '');
   if (/^[a-z]+:\/\//i.test(s) && !/^https:\/\//i.test(s)) return false;
@@ -97,9 +107,10 @@ function discardBody(res) {
 // way the agents do. apiUrl is a host name ("api.armosec.io") or an https URL.
 // The key travels only over https.
 async function discoverReceiver(apiUrl, fetchImpl, timeoutMs) {
-  const base = /^[a-z]+:\/\//i.test(apiUrl) ? apiUrl : `https://${apiUrl}`;
-  if (!/^https:\/\//i.test(base)) throw new ReportError('api-url is not https');
-  const res = await fetchImpl(`${base.replace(/\/+$/, '')}/api/v1/servicediscovery`, {
+  if (/^[a-z]+:\/\//i.test(apiUrl) && !/^https:\/\//i.test(apiUrl)) throw new ReportError('api-url is not https');
+  const host = apiHostPort(apiUrl);
+  if (!host) throw new ReportError('api-url is not a valid host');
+  const res = await fetchImpl(`https://${host}/api/v1/servicediscovery`, {
     signal: AbortSignal.timeout(timeoutMs),
   });
   if (!res.ok) {
@@ -146,4 +157,4 @@ async function send({ receiverUrl, customerGuid, accessKey, message, fetchImpl, 
   return last;
 }
 
-module.exports = { envelope, launchEntry, reportEntry, discoverReceiver, send, errorCode, apiHostAllowed, ENDPOINT, TOTAL_TIME_LIMIT_MS };
+module.exports = { envelope, launchEntry, reportEntry, discoverReceiver, send, errorCode, apiHostAllowed, apiHostPort, ENDPOINT, TOTAL_TIME_LIMIT_MS };

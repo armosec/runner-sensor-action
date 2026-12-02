@@ -17,11 +17,19 @@ test('discoverReceiver refuses a receiver outside the ARMO domain', async () => 
   await assert.rejects(report.discoverReceiver('api-test.armosec.io', other, 1000), /not an ARMO host/);
 });
 
+test('apiHostPort keeps only the host and port', () => {
+  assert.equal(report.apiHostPort('https://u@api.armosec.io/x?y=1'), 'api.armosec.io');
+  assert.equal(report.apiHostPort('API.armosec.io:8443'), 'api.armosec.io:8443');
+  assert.equal(report.apiHostPort('api-dev.armosec.io/'), 'api-dev.armosec.io');
+  // WHATWG URL reads a backslash as a slash: the host stays the ARMO host.
+  assert.equal(report.apiHostPort('https://api.armosec.io\\@example.com'), 'api.armosec.io');
+});
+
 test('apiHostAllowed: ARMO API hosts over https only', () => {
   for (const ok of ['api.armosec.io', 'api-us.armosec.io', 'api-dev.armosec.io', 'https://api.armosec.io/', 'API.ARMOSEC.IO']) {
     assert.equal(report.apiHostAllowed(ok), true, ok);
   }
-  for (const bad of ['api.example.com', 'http://api.armosec.io', 'api.armosec.io.example.com', 'evilapi.armosec.io', '', 'cloud-report.armosec.io']) {
+  for (const bad of ['api.example.com', 'http://api.armosec.io', 'api.armosec.io.example.com', 'evilapi.armosec.io', '', 'cloud-report.armosec.io', 'api.armosec.io@example.com', 'ftp://api.armosec.io']) {
     assert.equal(report.apiHostAllowed(bad), false, bad);
   }
 });

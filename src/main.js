@@ -169,10 +169,9 @@ async function runMain(deps) {
   if (credentialRejected) return fail('no-credential', 'ARMO rejected the credential');
 
   // 4. Start: the image through the Docker Engine API (design section 3).
-  if (delivery === 'binary' || (delivery === 'auto' && !socket)) {
-    // The sudo binary needs a binary package of the sensor artifact; not published yet.
-    return fail(socket ? 'binary-download-failed' : 'docker-missing', socket ? 'the binary delivery is not available yet' : 'no Docker socket, and the binary delivery is not available yet');
-  }
+  // The sudo binary needs a binary package of the sensor artifact; not published yet.
+  if (delivery === 'binary') return fail('binary-download-failed', 'the binary delivery is not available yet');
+  if (!socket) return fail('docker-missing', 'no Docker socket, and the binary delivery is not available yet');
   const api = d.api || docker.connect(socket);
   const pinged = await sensor.ping(api, Math.min(5000, left()));
   if (!pinged.ok) return fail('docker-missing', pinged.detail);
@@ -181,6 +180,7 @@ async function runMain(deps) {
   const prepared = await sensor.prepareImage(api, { image, archive, timeoutMs: left() });
   if (!prepared.ok) return fail(prepared.reason, prepared.detail);
   gh.saveState('sensor-ref', prepared.sensorRef || '', env);
+  if (prepared.noId) gh.warning('ARMO: the sensor image ID could not be read. The report has no sensor reference.');
   if (!archive && !image.includes('@sha256:')) {
     gh.warning('sensor-image is not pinned by digest. Pin it as <image>@sha256:<digest>.');
   }
@@ -199,7 +199,7 @@ async function runMain(deps) {
     // Read by the host agent today.
     NODE_NAME: ctx.nodeName(),
     CUSTOMERGUID: customerGuid,
-    API_URL: ctx.apiHost(apiUrl),
+    API_URL: report.apiHostPort(apiUrl),
   };
   if (keyInEnv) {
     // Test builds of the agent without runner mode read the key only from
@@ -244,6 +244,12 @@ if (require.main === module) {
   const sec = startTimeout(gh.getInput('start-timeout'));
   setTimeout(() => {
     process.stdout.write('::warning title=ARMO sensor::The ARMO sensor step reached its time limit. The job continues.\n');
+    try {
+      outcome(process.env, 'not-protected', 'start-timeout');
+      gh.saveState('sensor-reason', 'start-timeout');
+    } catch (err) {
+      // fail open
+    }
     process.exit(0);
   }, (sec + 5) * 1000).unref();
   runMain()

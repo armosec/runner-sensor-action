@@ -92,9 +92,9 @@ async function prepareImage(api, { image, archive, timeoutMs }) {
     } else {
       return fail('no sensor image is set (input sensor-image)');
     }
-    const res = await api.request('GET', `/images/${encodeURIComponent(ref)}/json`, { timeoutMs: 15000 });
+    const res = await api.request('GET', `/images/${encodeURIComponent(ref)}/json`, { timeoutMs: Math.min(15000, timeoutMs || 15000) });
     const id = res.status === 200 ? JSON.parse(res.body.toString('utf8')).Id : undefined;
-    return { ok: true, image: ref, sensorRef: digest || id };
+    return { ok: true, image: ref, sensorRef: digest || id, noId: !digest && !id };
   } catch (err) {
     return fail(short(err));
   }
@@ -183,10 +183,14 @@ async function inspectContainer(api, timeoutMs) {
 }
 
 // The agent's status file (action design, section 6), read through the
-// archive API, so it works in a `container:` job too. undefined when absent.
+// archive API, so it works in a `container:` job too.
+// Returns the parsed file, ABSENT (no such file: an agent without runner
+// mode), or undefined (not readable now: a timeout, a half-written file).
+const ABSENT = Object.freeze({ absent: true });
 async function readStatus(api, timeoutMs) {
   try {
     const res = await api.request('GET', `/containers/${CONTAINER}/archive?path=${encodeURIComponent(STATUS_FILE)}`, { timeoutMs: timeoutMs || 5000 });
+    if (res.status === 404) return ABSENT;
     if (res.status !== 200) return undefined;
     const content = docker.untarFirstFile(res.body);
     return content ? JSON.parse(content.toString('utf8')) : undefined;
@@ -225,7 +229,8 @@ async function waitReady(api, { deadlineAt, pattern, pollMs }, nowFn) {
       if (status && status.state === 'error') {
         return { ready: false, reason: status.error === 'probes-failed' ? 'probes-failed' : 'unknown', waitedMs: now() - start, status };
       }
-      if (!status && await logsContain(api, pattern || DEFAULT_READY_PATTERN, left())) {
+      // The log line only for an agent that writes no status file.
+      if (status === ABSENT && await logsContain(api, pattern || DEFAULT_READY_PATTERN, left())) {
         return { ready: true, waitedMs: now() - start };
       }
     }
@@ -241,13 +246,16 @@ async function jobEnd(api, waitMs, nowFn) {
   const now = nowFn || Date.now;
   const start = now();
   try {
-    const kill = await api.request('POST', `/containers/${CONTAINER}/kill?signal=SIGUSR1`, { timeoutMs: 5000 });
+    const kill = await api.request('POST', `/containers/${CONTAINER}/kill?signal=SIGUSR1`, { timeoutMs: Math.min(5000, waitMs) });
+    // 409: the agent exited between the inspect and the signal.
+    if (kill.status === 409) return { signalled: true, exited: true, waitedMs: now() - start };
     if (kill.status !== 204) return { signalled: false, exited: false, waitedMs: now() - start, detail: apiError(kill) };
   } catch (err) {
     return { signalled: false, exited: false, waitedMs: now() - start, detail: short(err) };
   }
   try {
-    const res = await api.request('POST', `/containers/${CONTAINER}/wait?condition=not-running`, { timeoutMs: waitMs });
+    const rest = Math.max(500, waitMs - (now() - start));
+    const res = await api.request('POST', `/containers/${CONTAINER}/wait?condition=not-running`, { timeoutMs: rest });
     return { signalled: true, exited: res.status === 200, waitedMs: now() - start };
   } catch (err) {
     return { signalled: true, exited: false, waitedMs: now() - start };
@@ -255,16 +263,17 @@ async function jobEnd(api, waitMs, nowFn) {
 }
 
 // Removes the container and the key volume, so the key file is gone.
-async function cleanup(api) {
+async function cleanup(api, timeoutMs) {
+  const t = Math.min(5000, timeoutMs || 5000);
   const out = { container: false, key: false };
   try {
-    const r = await api.request('DELETE', `/containers/${CONTAINER}?force=1`, { timeoutMs: 5000 });
+    const r = await api.request('DELETE', `/containers/${CONTAINER}?force=1`, { timeoutMs: t });
     out.container = r.status === 204 || r.status === 404;
   } catch (err) {
     // fail open
   }
   try {
-    const r = await api.request('DELETE', `/volumes/${KEY_VOLUME}?force=1`, { timeoutMs: 5000 });
+    const r = await api.request('DELETE', `/volumes/${KEY_VOLUME}?force=1`, { timeoutMs: t });
     out.key = r.status === 204 || r.status === 404;
   } catch (err) {
     // fail open
@@ -274,6 +283,7 @@ async function cleanup(api) {
 
 module.exports = {
   CONTAINER,
+  ABSENT,
   KEY_FILE,
   KEY_VOLUME,
   STATUS_FILE,

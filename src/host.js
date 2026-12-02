@@ -41,12 +41,26 @@ function startScript(hd) {
   return [
     'set -e',
     `D=${shq(hd)}`,
-    'install -D -m 0755 "$D/pkg/host-agent" /usr/sbin/host-agent',
-    'install -D -m 0644 "$D/pkg/config.json" /etc/host-agent/config.json',
-    'install -D -m 0644 "$D/pkg/ig-config.yaml" /root/.ig/config.yaml',
-    // An earlier start in the same job: stop it before its files go.
-    `systemctl stop ${UNIT} ${MIRROR_UNIT} 2>/dev/null || true`,
-    `systemctl reset-failed ${UNIT} ${MIRROR_UNIT} 2>/dev/null || true`,
+    // Milliseconds per part, for the start-up measurement (start.times).
+    'ms() { date +%s%3N; }',
+    't0=$(ms)',
+    // An earlier start in the same job: stop it before its files go. Only
+    // when a unit exists: systemctl on an unknown unit costs time.
+    `if systemctl list-units --all --plain --no-legend ${UNIT}.service ${MIRROR_UNIT}.service | grep -q .; then`,
+    `  systemctl stop ${UNIT} ${MIRROR_UNIT} 2>/dev/null || true`,
+    `  systemctl reset-failed ${UNIT} ${MIRROR_UNIT} 2>/dev/null || true`,
+    'fi',
+    't1=$(ms)',
+    // Move, not copy: the binary is large, and the work folder is on the
+    // same file system on hosted runners (a copy happens only otherwise).
+    'mkdir -p /etc/host-agent /root/.ig',
+    'mv -f "$D/pkg/host-agent" /usr/sbin/host-agent.new',
+    'chown 0:0 /usr/sbin/host-agent.new',
+    'chmod 0755 /usr/sbin/host-agent.new',
+    'mv -f /usr/sbin/host-agent.new /usr/sbin/host-agent',
+    'install -m 0644 -o 0 -g 0 "$D/pkg/config.json" /etc/host-agent/config.json',
+    'install -m 0644 -o 0 -g 0 "$D/pkg/ig-config.yaml" /root/.ig/config.yaml',
+    't2=$(ms)',
     // Root-only: the agent log may hold secrets of the job.
     `install -d -m 0700 ${RUN_DIR}`,
     'install -d -m 0755 /var/lib/host-agent/profiles',
@@ -56,15 +70,28 @@ function startScript(hd) {
     'rm -f "$D/key" "$D/agent.env"',
     `install -m 0755 -o 0 -g 0 "$D/mirror.sh" ${RUN_DIR}/mirror.sh`,
     `rm -f ${RUN_DIR}/status.json ${LOG_FILE} "$D/unit.state" "$D/status.json" "$D/log-ready" "$D/end.result"`,
+    't3=$(ms)',
     // Restart after a crash, not after the job-end signal (SIGUSR1). No
     // --collect: a failed unit stays loaded, so its exit status and restart
     // count stay readable. A short stop timeout keeps the job end fast.
-    `systemd-run --quiet --unit=${UNIT} -p Restart=on-failure -p RestartSec=1 ` +
+    // --no-block: do not wait for systemd's job queue.
+    `systemd-run --quiet --no-block --unit=${UNIT} -p Restart=on-failure -p RestartSec=1 ` +
       `-p RestartPreventExitStatus=SIGUSR1 -p TimeoutStopSec=3 -p UMask=0077 -p EnvironmentFile=${ENV_FILE} ` +
       `-p StandardOutput=append:${LOG_FILE} -p StandardError=append:${LOG_FILE} /usr/sbin/host-agent`,
-    `systemd-run --quiet --unit=${MIRROR_UNIT} --collect -p UMask=0022 /bin/sh ${RUN_DIR}/mirror.sh "$D"`,
+    `systemd-run --quiet --no-block --unit=${MIRROR_UNIT} --collect -p UMask=0022 /bin/sh ${RUN_DIR}/mirror.sh "$D"`,
+    't4=$(ms)',
+    'echo "stop-old $((t1-t0)) install $((t2-t1)) key $((t3-t2)) units $((t4-t3))" > "$D/start.times" || true',
     '',
   ].join('\n');
+}
+
+// "stop-old 3 install 40 key 12 units 210" (ms), or undefined.
+function readStartTimes(dir, fsx) {
+  try {
+    return String((fsx || fs).readFileSync(path.join(dir, 'start.times'), 'utf8')).trim() || undefined;
+  } catch (err) {
+    return undefined;
+  }
 }
 
 // Copies the unit state, the status file and a "log ready" marker into $1,
@@ -203,28 +230,55 @@ function launcherBody(image, hostScript, arch, useHostNsenter) {
 // Returns { ok } or { ok: false, detail, ran }: `ran` is false when the script
 // surely did not run (create or start failed, or the loader or nsenter was
 // not found: exit 126 or 127), so a second way may try it.
-async function runLauncher(api, body, end, now) {
+// A stopwatch: times[name] = milliseconds since the previous lap.
+function stopwatch(now) {
   const clock = now || Date.now;
-  const left = () => Math.max(1000, end - clock());
-  // Milliseconds per Docker call, for the start-up measurement.
   const times = {};
   let mark = clock();
-  const lap = (name) => {
-    const t = clock();
-    times[name] = t - mark;
-    mark = t;
+  return {
+    times,
+    lap(name) {
+      const t = clock();
+      times[name] = t - mark;
+      mark = t;
+    },
   };
-  const done = (r) => Object.assign(r, { times });
+}
+
+// Creates the launcher container (it does not start it).
+// Returns { ok, times } or { ok: false, ran: false, detail, times }.
+async function createLauncher(api, body, end, now) {
+  const clock = now || Date.now;
+  const left = () => Math.max(1000, end - clock());
+  const sw = stopwatch(now);
   await api.request('DELETE', `/containers/${LAUNCHER}?force=1`, { timeoutMs: left() }).catch(() => {});
-  lap('delete');
+  sw.lap('delete');
   let created;
   try {
     created = await api.request('POST', `/containers/create?name=${LAUNCHER}`, { json: body, timeoutMs: left() });
   } catch (err) {
-    return done({ ok: false, ran: false, detail: (err && err.code) || 'launcher error' });
+    return { ok: false, ran: false, detail: (err && err.code) || 'launcher error', times: sw.times };
   }
-  lap('create');
-  if (created.status !== 201) return done({ ok: false, ran: false, detail: `create: ${apiError(created)}` });
+  sw.lap('create');
+  if (created.status !== 201) return { ok: false, ran: false, detail: `create: ${apiError(created)}`, times: sw.times };
+  return { ok: true, times: sw.times };
+}
+
+async function runLauncher(api, body, end, now) {
+  const created = await createLauncher(api, body, end, now);
+  if (!created.ok) return created;
+  return runCreated(api, end, now, created.times);
+}
+
+// Starts the created launcher, waits for it, removes it.
+async function runCreated(api, end, now, createTimes) {
+  const clock = now || Date.now;
+  const left = () => Math.max(1000, end - clock());
+  const sw = stopwatch(now);
+  const times = sw.times;
+  Object.assign(times, createTimes || {});
+  const lap = (n) => sw.lap(n);
+  const done = (r) => Object.assign(r, { times });
   try {
     const started = await api.request('POST', `/containers/${LAUNCHER}/start`, { timeoutMs: left() });
     lap('start');
@@ -261,13 +315,29 @@ function launcherRunner(api, { image, hostDir, workDir, arch, now }) {
     hostPath(p) {
       return hostDir + p.slice(workDir.length);
     },
+    // Creates the first launcher early (in parallel with the package
+    // download); runScript of the same path then only starts it.
+    prepare(scriptPath, timeoutMs) {
+      const end = (now || Date.now)() + timeoutMs;
+      const hostScript = hostDir + scriptPath.slice(workDir.length);
+      this.prepared = { scriptPath, created: createLauncher(api, launcherBody(image, hostScript, arch, true), end, now) };
+    },
     // Both ways share one deadline. The second way (the image's own nsenter)
     // runs only when the first surely did not run the script, so a script
     // never runs twice.
     async runScript(scriptPath, timeoutMs) {
       const end = (now || Date.now)() + timeoutMs;
       const hostScript = hostDir + scriptPath.slice(workDir.length);
-      const first = Object.assign(await runLauncher(api, launcherBody(image, hostScript, arch, true), end, now), { way: 'host-nsenter' });
+      let firstResult;
+      const prepared = this.prepared && this.prepared.scriptPath === scriptPath ? this.prepared : undefined;
+      this.prepared = undefined;
+      if (prepared) {
+        const created = await prepared.created;
+        firstResult = created.ok ? await runCreated(api, end, now, created.times) : created;
+      } else {
+        firstResult = await runLauncher(api, launcherBody(image, hostScript, arch, true), end, now);
+      }
+      const first = Object.assign(firstResult, { way: 'host-nsenter' });
       if (first.ok || first.ran) return Object.assign({}, first, { attempts: [first] });
       const second = Object.assign(await runLauncher(api, launcherBody(image, hostScript, arch, false), end, now), { way: 'image-nsenter' });
       const attempts = [first, second];
@@ -376,4 +446,5 @@ module.exports = {
   logReady,
   waitReady,
   readEndResult,
+  readStartTimes,
 };

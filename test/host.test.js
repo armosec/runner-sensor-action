@@ -18,7 +18,9 @@ test('startScript: unit with restart on failure, not after SIGUSR1; key moved to
   const s = host.startScript('/home/runner/work/_temp/armo-sensor');
   assert.match(s, /D='\/home\/runner\/work\/_temp\/armo-sensor'/);
   // No --collect on the agent unit: a failed unit keeps its exit status and restart count.
-  assert.match(s, /systemd-run --quiet --unit=armo-sensor -p Restart=on-failure -p RestartSec=1 -p RestartPreventExitStatus=SIGUSR1 -p TimeoutStopSec=3/);
+  assert.match(s, /systemd-run --quiet --no-block --unit=armo-sensor -p Restart=on-failure -p RestartSec=1 -p RestartPreventExitStatus=SIGUSR1 -p TimeoutStopSec=3/);
+  // The binary is moved, not copied, and owned by root.
+  assert.match(s, /mv -f "\$D\/pkg\/host-agent" \/usr\/sbin\/host-agent.new\nchown 0:0 \/usr\/sbin\/host-agent.new\nchmod 0755/);
   assert.match(s, /install -d -m 0700 \/run\/armo\/runner-sensor/);
   assert.ok(s.indexOf('systemctl stop') < s.indexOf('rm -f /run/armo/runner-sensor/status.json'));
   assert.match(s, /install -m 0400 -o 0 -g 0 "\$D\/key" \/run\/armo-key\/access-key/);
@@ -90,6 +92,20 @@ test('launcherRunner: falls back to the image nsenter only when the loader was n
   const fail = await both.runScript('/w/start.sh', 5000);
   assert.equal(fail.ok, false);
   assert.match(fail.detail, /exit 127.*with the image's nsenter: exit 127/);
+});
+
+test('launcherRunner: prepare creates early; runScript of the same path only starts it', async () => {
+  const api = fakeEngine();
+  const r = host.launcherRunner(api, { image: 'i', hostDir: '/h', workDir: '/w', arch: 'x64' });
+  r.prepare('/w/start.sh', 5000);
+  await new Promise((resolve) => setImmediate(resolve));
+  const createsBefore = api.calls.filter((c) => c.path.startsWith('/containers/create')).length;
+  assert.equal(createsBefore, 1);
+  const ok = await r.runScript('/w/start.sh', 5000);
+  assert.equal(ok.ok, true);
+  assert.equal(api.calls.filter((c) => c.path.startsWith('/containers/create')).length, 1);
+  assert.equal(ok.attempts[0].way, 'host-nsenter');
+  assert.match(host.describeAttempt(ok.attempts[0]), /^host-nsenter \d+\.\d s ok \(delete/);
 });
 
 test('launcherRunner: a script that ran and failed is not run a second time', async () => {

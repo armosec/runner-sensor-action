@@ -200,9 +200,9 @@ async function runMain(deps) {
   if (!pkg) return fail('binary-download-failed', `no sensor package is pinned for ${arch} in this action release`);
 
   // Seconds from the step start at each phase, for the start-up measurement.
-  const at = {};
+  const phases = {};
   const mark = (name) => {
-    at[name] = ((d.now() - startedMs) / 1000).toFixed(1);
+    phases[name] = ((d.now() - startedMs) / 1000).toFixed(1);
   };
   mark('reported');
 
@@ -228,6 +228,8 @@ async function runMain(deps) {
     gh.saveState('delivery', 'sudo', env);
   }
   const hostDir = runner.kind === 'launcher' ? runner.hostDir : workDir;
+  // The launcher container is created now, while the package downloads.
+  if (runner.prepare) runner.prepare(path.join(workDir, 'start.sh'), left());
   mark('host-access');
 
   // 6. The agent's whole environment (design D8 and section 6), as a
@@ -284,7 +286,7 @@ async function runMain(deps) {
     gh.saveState('ready-at', at, env);
     gh.info(`ARMO: sensor ready after ${((d.now() - startedMs) / 1000).toFixed(1)} s from the step start.`);
     mark('ready');
-    gh.info(`ARMO: timing, seconds from the step start: start attempted reported ${at.reported}, host access ${at['host-access']}, package ${at.package}, unit started ${at.unit}, ready ${at.ready}.`);
+    gh.info(`ARMO: timing, seconds from the step start: start attempted reported ${phases.reported}, host access ${phases['host-access']}, package ${phases.package}, unit started ${phases.unit}, ready ${phases.ready}; start script ms: ${host.readStartTimes(workDir, d.fsx) || 'n/a'}.`);
     if (ready.restarts > 0) gh.warning(`ARMO: the sensor restarted ${ready.restarts} time(s) during start-up.`);
     gh.addSummary(`### ARMO protection\n\nMonitored from ${at}.\n`, env);
     outcome(env, 'protected');

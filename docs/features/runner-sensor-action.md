@@ -80,7 +80,11 @@ action reports `binary-download-failed`; the tests pass a package with the test-
 "Ready" needs the unit active and the agent ready (status file `ready`, or for an agent without
 runner mode its log line `started open tracing`). The post step reads the unit again: an active
 unit is `running`, a stopped one is `exited` with its exit status. `NRestarts` above 0 gives a
-warning and `sensor.restarts` in the report (an additive field).
+warning and `sensor.restarts` and `sensor.lastRestartAt` in the report (additive fields), and a
+job summary line with the count and the time. The agent raises no alert when it is killed, so a
+restart is the only sign of a kill on the runner. The time comes from the unit's
+`ExecMainStartTimestampMonotonic` (the current agent process start), which the mirror turns into
+wall-clock time.
 
 ## The interface to the agent
 

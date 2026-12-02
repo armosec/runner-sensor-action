@@ -108,6 +108,40 @@ test('launcherRunner: prepare creates early; runScript of the same path only sta
   assert.match(host.describeAttempt(ok.attempts[0]), /^host-nsenter \d+\.\d s ok \(delete/);
 });
 
+test('launcherRunner: a failed early create goes to the image nsenter; another path is not taken from prepare', async () => {
+  let creates = 0;
+  const api = fakeEngine({ 'POST /containers/create': () => (++creates === 1 ? json(500, { message: 'no' }) : json(201, { Id: 'x' })) });
+  const r = host.launcherRunner(api, { image: 'i', hostDir: '/h', workDir: '/w', arch: 'x64' });
+  r.prepare('/w/start.sh', 5000);
+  const ok = await r.runScript('/w/start.sh', 5000);
+  assert.equal(ok.ok, true);
+  assert.deepEqual(ok.attempts.map((a) => a.way), ['host-nsenter', 'image-nsenter']);
+  const api2 = fakeEngine();
+  const r2 = host.launcherRunner(api2, { image: 'i', hostDir: '/h', workDir: '/w', arch: 'x64' });
+  r2.prepare('/w/start.sh', 5000);
+  await r2.runScript('/w/end.sh', 5000);
+  const last = api2.calls.filter((c) => c.path.startsWith('/containers/create')).at(-1);
+  assert.equal(last.opts.json.Cmd.at(-1), '/h/end.sh');
+});
+
+test('launcherRunner: discard removes an early-created launcher', async () => {
+  const api = fakeEngine();
+  const r = host.launcherRunner(api, { image: 'i', hostDir: '/h', workDir: '/w', arch: 'x64' });
+  r.prepare('/w/start.sh', 5000);
+  await r.discard();
+  assert.ok(api.calls.at(-1).method === 'DELETE' && api.calls.at(-1).path.startsWith('/containers/armo-sensor-launch'));
+});
+
+test('startScript: no shell arithmetic after the units start; readStartTimes computes the parts', () => {
+  const s = host.startScript('/w');
+  assert.ok(!s.slice(s.indexOf('systemd-run')).includes('$(('));
+  const dir = tmp();
+  fs.writeFileSync(path.join(dir, 'start.times'), '1000 1005 1015 1021 1036\n');
+  assert.equal(host.readStartTimes(dir), 'stop-old 5 install 10 key 6 units 15');
+  fs.writeFileSync(path.join(dir, 'start.times'), '0 0 0 0 0\n');
+  assert.equal(host.readStartTimes(dir), undefined);
+});
+
 test('launcherRunner: a script that ran and failed is not run a second time', async () => {
   const api = fakeEngine({}, () => false);
   const r = host.launcherRunner(api, { image: 'i', hostDir: '/h', workDir: '/w', arch: 'x64' });

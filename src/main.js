@@ -188,8 +188,10 @@ async function runMain(deps) {
   }
   gh.saveState('launch', 'starting', env);
 
+  let runner; // set in step 5; fail() discards its early-created launcher
   const fail = (reason, detail) => {
     stopDownload.abort(); // an early end: do not keep downloading the package
+    if (runner && runner.discard) runner.discard().catch(() => {});
     gh.saveState('sensor-reason', reason, env);
     outcome(env, 'not-protected', reason);
     gh.warning(`ARMO protection did not start (${reason}): ${detail}. The job continues without monitoring.`);
@@ -207,7 +209,6 @@ async function runMain(deps) {
   mark('reported');
 
   // 5. How to reach the host: sudo on a plain job, the launcher in a container: job.
-  let runner;
   if (jobInContainer) {
     const api = d.api || docker.connect(socket);
     let self;

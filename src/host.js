@@ -41,8 +41,9 @@ function startScript(hd) {
   return [
     'set -e',
     `D=${shq(hd)}`,
-    // Milliseconds per part, for the start-up measurement (start.times).
-    'ms() { date +%s%3N; }',
+    // Milliseconds since the epoch, for the start-up measurement. Never fails:
+    // a date without %3N gives 0, and the parts are computed in Node.
+    `ms() { v=$(date +%s%3N 2>/dev/null) || v=0; case "$v" in *[!0-9]*|'') v=0 ;; esac; echo "$v"; }`,
     't0=$(ms)',
     // An earlier start in the same job: stop it before its files go. Only
     // when a unit exists: systemctl on an unknown unit costs time.
@@ -80,7 +81,9 @@ function startScript(hd) {
       `-p StandardOutput=append:${LOG_FILE} -p StandardError=append:${LOG_FILE} /usr/sbin/host-agent`,
     `systemd-run --quiet --no-block --unit=${MIRROR_UNIT} --collect -p UMask=0022 /bin/sh ${RUN_DIR}/mirror.sh "$D"`,
     't4=$(ms)',
-    'echo "stop-old $((t1-t0)) install $((t2-t1)) key $((t3-t2)) units $((t4-t3))" > "$D/start.times" || true',
+    // Raw stamps only: no arithmetic after the units started, so a timing
+    // problem can never turn a good start into a failed one.
+    'echo "$t0 $t1 $t2 $t3 $t4" > "$D/start.times" 2>/dev/null || true',
     '',
   ].join('\n');
 }
@@ -88,7 +91,9 @@ function startScript(hd) {
 // "stop-old 3 install 40 key 12 units 210" (ms), or undefined.
 function readStartTimes(dir, fsx) {
   try {
-    return String((fsx || fs).readFileSync(path.join(dir, 'start.times'), 'utf8')).trim() || undefined;
+    const t = String((fsx || fs).readFileSync(path.join(dir, 'start.times'), 'utf8')).trim().split(/\s+/).map(Number);
+    if (t.length !== 5 || t.some((n) => !Number.isFinite(n) || n <= 0)) return undefined;
+    return `stop-old ${t[1] - t[0]} install ${t[2] - t[1]} key ${t[3] - t[2]} units ${t[4] - t[3]}`;
   } catch (err) {
     return undefined;
   }
@@ -300,13 +305,16 @@ async function runCreated(api, end, now, createTimes) {
   }
 }
 
-// "host-nsenter 2.1 s (delete 0.0, create 0.3, start 0.4, wait 1.3, cleanup 0.1)".
+// "host-nsenter 0.5 s ok (delete 0.0, create 0.7 early, start 0.1, wait 0.4, cleanup 0.0)".
+// The total counts only what the step waited for: an early create ran in
+// parallel with the package download.
 function describeAttempt(a) {
   const t = a.times || {};
   const s = (ms) => (ms === undefined ? '-' : (ms / 1000).toFixed(1));
-  const total = Object.values(t).reduce((x, y) => x + y, 0);
+  const waited = Object.entries(t).filter(([k]) => !(a.early && (k === 'delete' || k === 'create')));
+  const total = waited.reduce((x, [, y]) => x + y, 0);
   return `${a.way} ${s(total)} s ${a.ok ? 'ok' : `failed (${a.detail})`} ` +
-    `(delete ${s(t.delete)}, create ${s(t.create)}, start ${s(t.start)}, wait ${s(t.wait)}, cleanup ${s(t.cleanup)})`;
+    `(delete ${s(t.delete)}, create ${s(t.create)}${a.early ? ' early' : ''}, start ${s(t.start)}, wait ${s(t.wait)}, cleanup ${s(t.cleanup)})`;
 }
 
 function launcherRunner(api, { image, hostDir, workDir, arch, now }) {
@@ -324,6 +332,15 @@ function launcherRunner(api, { image, hostDir, workDir, arch, now }) {
       const hostScript = hostDir + scriptPath.slice(workDir.length);
       this.prepared = { scriptPath, created: createLauncher(api, launcherBody(image, hostScript, arch, true), end, now) };
     },
+    // Removes an early-created launcher that will not be started (the main
+    // step ended before the start). Best effort; the post step also removes it.
+    async discard() {
+      const prepared = this.prepared;
+      this.prepared = undefined;
+      if (!prepared) return;
+      await prepared.created.catch(() => undefined);
+      await api.request('DELETE', `/containers/${LAUNCHER}?force=1`, { timeoutMs: 5000 }).catch(() => {});
+    },
     // Both ways share one deadline. The second way (the image's own nsenter)
     // runs only when the first surely did not run the script, so a script
     // never runs twice.
@@ -336,6 +353,7 @@ function launcherRunner(api, { image, hostDir, workDir, arch, now }) {
       if (prepared) {
         const created = await prepared.created;
         firstResult = created.ok ? await runCreated(api, end, now, created.times) : created;
+        firstResult.early = true;
       } else {
         firstResult = await runLauncher(api, launcherBody(image, hostScript, arch, true), end, now);
       }

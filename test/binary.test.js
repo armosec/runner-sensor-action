@@ -48,6 +48,10 @@ test('start: no value on any command line; key and env through stdin into root-o
   assert.match(envWrite.input, /export CONFIG_DIR='\/etc\/host-agent'/);
   const launch = exec.calls.at(-1);
   assert.deepEqual(launch.args.slice(0, 4), ['-n', 'setsid', '-f', 'sh']);
+  // The PID file is written with umask 022 (readable by the steps), the log after umask 077.
+  const script = launch.args.at(-1);
+  assert.ok(script.indexOf('umask 022') < script.indexOf('agent.pid'));
+  assert.ok(script.indexOf('agent.pid') < script.indexOf('umask 077'));
 });
 
 test('start: a package without the agent fails with binary-download-failed', () => {

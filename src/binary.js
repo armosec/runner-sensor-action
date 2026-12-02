@@ -130,8 +130,9 @@ function start({ file, env, accessKey, workDir }, exec) {
   r = writeRootFile(run, ENV_FILE, envFile(agentEnv), '0400');
   if (r.status !== 0) return fail('unknown', `env file: ${firstLine(r.stderr)}`);
   // sudo resets the environment; the agent gets only the env file. The shell
-  // writes its PID, then becomes the agent (exec), so the PID is the agent's.
-  const script = `umask 077; set -a; . ${ENV_FILE}; set +a; echo $$ > ${PID_FILE}; exec ${BIN} >> ${LOG_FILE} 2>&1 < /dev/null`;
+  // writes its PID (world-readable, so the steps can read it), then becomes
+  // the agent (exec), so the PID is the agent's. The log is root-only.
+  const script = `set -a; . ${ENV_FILE}; set +a; umask 022; echo $$ > ${PID_FILE}; umask 077; exec ${BIN} >> ${LOG_FILE} 2>&1 < /dev/null`;
   r = run('sudo', ['-n', 'setsid', '-f', 'sh', '-c', script], { timeoutMs: 15000 });
   if (r.status !== 0) return fail('unknown', `start: ${firstLine(r.stderr)}`);
   return { ok: true };

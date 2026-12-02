@@ -54,6 +54,14 @@ How the start script reaches the host:
 | Plain job | `sudo -n /bin/sh start.sh` (`sudoRunner`) |
 | `container:` job | The Docker socket launcher (`launcherRunner`): one container from the job's own image, as root, privileged, in the host PID namespace, with the host's root mounted read-only. It runs the host's own `nsenter` through the host's dynamic loader, then `sh start.sh` in the host's namespaces. So the job image needs no `sh` or `nsenter`. If that fails, it tries the image's own `nsenter` |
 
+Start-up time: the main step creates the launcher container while the package downloads
+(`prepare` in `launcherRunner`), and only starts it when the package is ready. The start script
+moves the binary into place (no copy), starts the units with `systemd-run --no-block`, and skips
+`systemctl stop` when no unit exists yet; it takes about 50 ms. The step logs one timing line
+(seconds from the step start per phase, and the start script's milliseconds per part) and, in a
+`container:` job, the launcher way with its Docker call times. Measured 2026-12-02: step start to
+ready 1.8 to 2.2 s on plain jobs and 2.8 to 3.7 s on `container:` jobs.
+
 The work folder is `RUNNER_TEMP/armo-sensor`. In a `container:` job the action finds its host
 path from the Docker API (`inspectSelf`: the job container's mounts).
 

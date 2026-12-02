@@ -15,7 +15,7 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     steps:
-      - uses: armosec-token-health-st/runner-sensor-action@<commit SHA>
+      - uses: armosec/runner-sensor-action@<commit SHA>
         continue-on-error: true
         timeout-minutes: 2
         with:

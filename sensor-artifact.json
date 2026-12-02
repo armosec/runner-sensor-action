@@ -2,12 +2,12 @@
   "comment": "The sensor package that this action release runs (design D10). Test pin: the runner-mode build with the first-scan-done signal (0.0.618-startup1), release agent-runner-mode-startup1 of the private test repo. A private release needs a token to download, so on hosted runners the tests pass the same file with the sensor-package input. The production pin replaces it when the sensor artifact (SUB-10388) is public.",
   "binary": {
     "x64": {
-      "url": "https://github.com/armosec-token-health-st/github-hosted-runners-test/releases/download/agent-runner-mode-startup1/pkg-amd64.tar.zst",
+      "url": "https://github.com/armosec/github-hosted-runners-test/releases/download/agent-runner-mode-startup1/pkg-amd64.tar.zst",
       "sha256": "908454945e47fc39c2fe80656d7a28c087fc54f811403d1e039d352574ed5ff3",
       "format": "zst"
     },
     "arm64": {
-      "url": "https://github.com/armosec-token-health-st/github-hosted-runners-test/releases/download/agent-runner-mode-startup1/pkg-arm64.tar.zst",
+      "url": "https://github.com/armosec/github-hosted-runners-test/releases/download/agent-runner-mode-startup1/pkg-arm64.tar.zst",
       "sha256": "b3d6f63a2a9f02a8935bc9ce0149e9bd61a9f7cd6956acd59afc45c6eaeab4fa",
       "format": "zst"
     }

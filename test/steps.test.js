@@ -87,6 +87,16 @@ test('a restart is reported: warning in main, restarts in the report and the sum
   assert.match(fs.readFileSync(env.GITHUB_STEP_SUMMARY, 'utf8'), /restarted 2 time\(s\), the last one at 2026-12-02T09:59:00.000Z/);
 });
 
+test('a probe failure while the unit still runs is reported, not hidden behind running', async () => {
+  const env = pkgEnv();
+  const f = fakeFetch([200]);
+  const exec = plainHost(env);
+  await runMain(deps(env, f, { exec }));
+  hostWrites(workDir(env), { status: { state: 'error', error: 'probes-failed', readyAt: 't' } });
+  await runPost({ env: postEnv(env), fetchImpl: f, exec });
+  assert.deepEqual(f.posts()[1].body.entries[0].sensor, { state: 'exited', exitCode: 0, reason: 'probes-failed' });
+});
+
 test('sensor stopped before the job end: exited with its status', async () => {
   const env = pkgEnv();
   const f = fakeFetch([200]);
@@ -212,6 +222,9 @@ test('inputs: both empty is a notice (fork); one empty names it; a bad api-url n
     process.stdout.write = orig;
   }
   const text = out.join('');
+  const badUrl = jobEnv({ 'INPUT_API-URL': 'api.example.com' });
+  await runMain(deps(badUrl, fakeFetch(), { exec: fakeExec() }));
+  assert.equal(readKv(badUrl.GITHUB_OUTPUT).reason, 'api-url-not-allowed');
   assert.match(text, /::warning[^\n]*the input access-key is empty/);
   assert.match(text, /::warning[^\n]*the input api-url \("api.example.com"\)/);
 });

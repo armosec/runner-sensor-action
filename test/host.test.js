@@ -40,6 +40,20 @@ test('endScript: SIGUSR1 to the main process, a 5 s wait, stop, key folder delet
   assert.match(s, /rm -f "\$D\/key" "\$D\/agent.env"/);
 });
 
+test('root writes into the work folder go through put (no write through a planted link)', () => {
+  const scripts = [host.startScript('/w'), host.mirrorScript(), host.endScript('/w', 5)];
+  for (const s of scripts) {
+    assert.match(s, /mktemp "\$D\/\.armo\.XXXXXX"/);
+    assert.match(s, /mv -fT "\$t" "\$D\/\$1"/);
+    // No redirect, copy or touch into $D outside put.
+    const outside = s.replace(/put\(\) \{[\s\S]*?\n\}/, '');
+    assert.ok(!/>\s*"\$D\//.test(outside), s);
+    assert.ok(!/cp -f [^\n]*"\$D\//.test(outside), s);
+  }
+  assert.match(host.mirrorScript(), /\| put unit.state/);
+  assert.match(host.endScript('/w', 5), /\| put end.result/);
+});
+
 test('writeWorkFiles: key and env 0600, never in the scripts', () => {
   const dir = tmp();
   host.writeWorkFiles(dir, { env: { A: '1' }, accessKey: 'secret-value' });
@@ -69,7 +83,10 @@ test('launcherBody: host nsenter through the host loader, root, privileged, host
   assert.equal(b.User, '0:0');
   assert.deepEqual(b.Entrypoint, ['/armo-host/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1']);
   assert.deepEqual(b.Cmd.slice(0, 3), ['--library-path', '/armo-host/usr/lib/aarch64-linux-gnu', '/armo-host/usr/bin/nsenter']);
-  assert.deepEqual(b.Cmd.slice(-2), ['/bin/sh', '/home/runner/work/_temp/armo-sensor/start.sh']);
+  // The script runs through a wrapper that never passes on 126 or 127.
+  assert.deepEqual(b.Cmd.slice(-6, -3), ['--', '/bin/sh', '-c']);
+  assert.match(b.Cmd.at(-3), /-eq 126 \] \|\| \[ "\$s" -eq 127 \]; then exit 1/);
+  assert.deepEqual(b.Cmd.slice(-2), ['armo-host', '/home/runner/work/_temp/armo-sensor/start.sh']);
   assert.equal(b.HostConfig.Privileged, true);
   assert.equal(b.HostConfig.PidMode, 'host');
   assert.deepEqual(b.HostConfig.Mounts, [{ Type: 'bind', Source: '/', Target: '/armo-host', ReadOnly: true }]);

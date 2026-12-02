@@ -64,10 +64,11 @@ function detectRunner(env, facts) {
   if (platform !== 'linux') {
     return { supported: false, detail: `runner OS ${env.RUNNER_OS || platform} is not supported` };
   }
-  if (env.RUNNER_ENVIRONMENT && env.RUNNER_ENVIRONMENT !== 'github-hosted') {
+  // Exactly github-hosted: an unset value is not proof of a hosted runner.
+  if (env.RUNNER_ENVIRONMENT !== 'github-hosted') {
     return {
       supported: false,
-      detail: `runner environment ${env.RUNNER_ENVIRONMENT} is not supported (GitHub-hosted runners only)`,
+      detail: `runner environment ${env.RUNNER_ENVIRONMENT || '(not set)'} is not supported (GitHub-hosted runners only)`,
     };
   }
   return { supported: true };

@@ -41,13 +41,14 @@ function sensorState(launch, savedReason, found) {
   const withRestarts = (s) => (unit.restarts > 0
     ? Object.assign(s, { restarts: unit.restarts }, unit.lastRestartAt ? { lastRestartAt: unit.lastRestartAt } : {})
     : s);
-  if (unit.active && (st.state === 'ready' || found.wasReady || found.logReady)) {
-    return withRestarts({ state: 'running', lastStatusAt: st.updatedAt || ctx.nowIso() });
-  }
+  // A probe failure first: an agent can report it while its unit still runs.
   if (st.state === 'error' && st.error === 'probes-failed') {
     return withRestarts(found.wasReady || st.readyAt
       ? { state: 'exited', exitCode: unit.exitStatus, reason: 'probes-failed' }
       : { state: 'never-started', reason: 'probes-failed' });
+  }
+  if (unit.active && (st.state === 'ready' || found.wasReady || found.logReady)) {
+    return withRestarts({ state: 'running', lastStatusAt: st.updatedAt || ctx.nowIso() });
   }
   if (!unit.active && (found.wasReady || st.readyAt)) {
     return withRestarts({ state: 'exited', exitCode: unit.exitStatus, reason: 'sensor-exited' });

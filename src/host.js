@@ -36,11 +36,26 @@ function envFile(env) {
     .join('\n') + '\n';
 }
 
+// `put NAME` writes stdin to $D/NAME as root without following a link that
+// job code planted there: a new random file (mktemp: O_EXCL, never an
+// existing name) in the same folder, then a rename over NAME (-T: never into
+// a folder). The rename replaces a link; it does not write through it. A $D
+// that is itself a link is skipped. Never fails the calling script.
+const PUT = [
+  'put() {',
+  '  [ -d "$D" ] && [ ! -L "$D" ] || { cat >/dev/null; return 0; }',
+  '  t=$(mktemp "$D/.armo.XXXXXX" 2>/dev/null) || { cat >/dev/null; return 0; }',
+  '  if cat > "$t" && chmod 0644 "$t" && mv -fT "$t" "$D/$1"; then return 0; fi',
+  '  rm -f "$t"; return 0',
+  '}',
+].join('\n');
+
 // The start script. `hd` is the work folder as the host sees it.
 function startScript(hd) {
   return [
     'set -e',
     `D=${shq(hd)}`,
+    PUT,
     // Milliseconds since the epoch, for the start-up measurement. Never fails:
     // a date without %3N gives 0, and the parts are computed in Node.
     `ms() { v=$(date +%s%3N 2>/dev/null) || v=0; case "$v" in *[!0-9]*|'') v=0 ;; esac; echo "$v"; }`,
@@ -83,7 +98,7 @@ function startScript(hd) {
     't4=$(ms)',
     // Raw stamps only: no arithmetic after the units started, so a timing
     // problem can never turn a good start into a failed one.
-    'echo "$t0 $t1 $t2 $t3 $t4" > "$D/start.times" 2>/dev/null || true',
+    'echo "$t0 $t1 $t2 $t3 $t4" | put start.times || true',
     '',
   ].join('\n');
 }
@@ -104,12 +119,14 @@ function readStartTimes(dir, fsx) {
 function mirrorScript() {
   return [
     'D="$1"',
+    PUT,
     'while :; do',
     // ExecMainStartTimestampMonotonic: when the current agent process started
     // (after a restart: the restart time), in microseconds since boot.
-    `  systemctl show ${UNIT} -p ActiveState -p SubState -p NRestarts -p MainPID -p ExecMainStatus -p ExecMainCode -p ExecMainStartTimestampMonotonic > "$D/unit.tmp" 2>/dev/null && echo "UptimeUs=$(awk '{printf "%d", $1*1000000}' /proc/uptime)" >> "$D/unit.tmp" && echo "NowMs=$(date +%s%3N)" >> "$D/unit.tmp" && mv -f "$D/unit.tmp" "$D/unit.state"`,
-    `  if [ -f ${RUN_DIR}/status.json ]; then cp -f ${RUN_DIR}/status.json "$D/status.tmp" && mv -f "$D/status.tmp" "$D/status.json"; fi`,
-    `  if [ ! -f "$D/log-ready" ] && grep -qF ${shq(READY_LINE)} ${LOG_FILE} 2>/dev/null; then : > "$D/log-ready"; fi`,
+    `  { systemctl show ${UNIT} -p ActiveState -p SubState -p NRestarts -p MainPID -p ExecMainStatus -p ExecMainCode -p ExecMainStartTimestampMonotonic 2>/dev/null; ` +
+      `echo "UptimeUs=$(awk '{printf "%d", $1*1000000}' /proc/uptime)"; echo "NowMs=$(date +%s%3N)"; } | put unit.state`,
+    `  if [ -f ${RUN_DIR}/status.json ]; then put status.json < ${RUN_DIR}/status.json; fi`,
+    `  if [ ! -e "$D/log-ready" ] && grep -qF ${shq(READY_LINE)} ${LOG_FILE} 2>/dev/null; then : | put log-ready; fi`,
     '  sleep 0.5',
     'done',
     '',
@@ -123,11 +140,12 @@ function endScript(hd, waitSec) {
   const tenths = Math.max(1, Math.round(waitSec * 10));
   return [
     `D=${shq(hd)}`,
+    PUT,
     'rm -f "$D/key" "$D/agent.env"',
     `systemctl kill --kill-whom=main -s SIGUSR1 ${UNIT} 2>/dev/null || true`,
     'i=0',
     `while systemctl is-active -q ${UNIT} && [ "$i" -lt ${tenths} ]; do sleep 0.1; i=$((i+1)); done`,
-    `if systemctl is-active -q ${UNIT}; then echo timeout > "$D/end.result"; else echo "exited $i" > "$D/end.result"; fi`,
+    `if systemctl is-active -q ${UNIT}; then echo timeout | put end.result; else echo "exited $i" | put end.result; fi`,
     `rm -rf ${KEY_DIR}`,
     `systemctl stop --no-block ${UNIT} ${MIRROR_UNIT} 2>/dev/null || true`,
     '',
@@ -219,8 +237,13 @@ async function inspectSelf(api, containerId, dir, timeoutMs) {
 // The container body that runs `sh <hostScript>` on the host. useHostNsenter:
 // the host's nsenter through the host's loader (any job image), else the
 // image's own nsenter.
+// The host script never exits 126 or 127 through this wrapper, so those two
+// codes always mean "the loader, nsenter or /bin/sh did not run", and the
+// fallback can never run a script a second time.
+const NO_127 = '/bin/sh "$1"; s=$?; if [ "$s" -eq 126 ] || [ "$s" -eq 127 ]; then exit 1; fi; exit "$s"';
+
 function launcherBody(image, hostScript, arch, useHostNsenter) {
-  const ns = ['-t', '1', '-m', '-u', '-i', '-n', '-p', '--', '/bin/sh', hostScript];
+  const ns = ['-t', '1', '-m', '-u', '-i', '-n', '-p', '--', '/bin/sh', '-c', NO_127, 'armo-host', hostScript];
   const l = LOADERS[arch] || LOADERS.x64;
   const body = {
     Image: image,

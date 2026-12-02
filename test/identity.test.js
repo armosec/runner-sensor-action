@@ -57,6 +57,10 @@ test('detectRunner skips Windows, macOS and self-hosted runners', () => {
   const self = identity.detectRunner(jobEnv({ RUNNER_ENVIRONMENT: 'self-hosted' }), { platform: 'linux' });
   assert.equal(self.supported, false);
   assert.match(self.detail, /self-hosted/);
+  // Unset is not proof of a hosted runner.
+  const unset = identity.detectRunner(jobEnv({ RUNNER_ENVIRONMENT: undefined }), { platform: 'linux' });
+  assert.equal(unset.supported, false);
+  assert.match(unset.detail, /not set/);
 });
 
 test('normaliseArch', () => {

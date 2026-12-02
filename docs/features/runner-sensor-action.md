@@ -62,6 +62,13 @@ moves the binary into place (no copy), starts the units with `systemd-run --no-b
 `container:` job, the launcher way with its Docker call times. Measured 2026-12-02: step start to
 ready 1.8 to 2.2 s on plain jobs and 2.8 to 3.7 s on `container:` jobs.
 
+Root writes into the work folder (the mirror files, `end.result`, `start.times`) go through the
+shell function `put`: a new random file in the folder, then a rename over the name. So a link
+that job code plants in the folder is replaced, never written through. In a `container:` job the
+launcher runs the host script through a small wrapper that never passes on exit codes 126 or 127,
+so those two codes always mean "the launcher could not run", and the fallback never runs a
+script twice.
+
 The work folder is `RUNNER_TEMP/armo-sensor`. In a `container:` job the action finds its host
 path from the Docker API (`inspectSelf`: the job container's mounts).
 

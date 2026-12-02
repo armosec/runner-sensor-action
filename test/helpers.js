@@ -117,4 +117,45 @@ function statusArchive(obj) {
   return { status: 200, body: docker.tarOneFile('status.json', JSON.stringify(obj), 0o644) };
 }
 
-module.exports = { jobEnv, readKv, postEnv, fakeFetch, fakeEngine, statusArchive, json };
+// A fake child-process runner for the binary path. `tar` creates the package
+// files in the target folder; `grep` answers opts.grep (default 0, found).
+function fakeExec(opts) {
+  const o = opts || {};
+  const calls = [];
+  const run = (cmd, args, options) => {
+    calls.push({ cmd, args, input: options && options.input });
+    if (cmd === 'tar') {
+      const dir = args[args.indexOf('-C') + 1];
+      for (const f of o.tarFiles || ['host-agent', 'config.json', 'ig-config.yaml']) fs.writeFileSync(path.join(dir, f), 'x');
+      return { status: 0, stdout: '', stderr: '' };
+    }
+    if (args.includes('grep')) return { status: o.grep === undefined ? 0 : o.grep, stdout: '', stderr: '' };
+    if (args.includes('kill') && o.onKill) o.onKill();
+    if (o.sudo === false) return { status: 1, stdout: '', stderr: 'a password is required' };
+    return { status: 0, stdout: '', stderr: '' };
+  };
+  run.calls = calls;
+  return run;
+}
+
+// A fake file reader for /run/armo/runner-sensor and /proc.
+function fakeFs(opts) {
+  const state = Object.assign({ pid: 4242, alive: true, status: undefined }, opts || {});
+  return {
+    state,
+    readFileSync: (p) => {
+      if (p.endsWith('agent.pid')) {
+        if (!state.pid) throw Object.assign(new Error('no pid'), { code: 'ENOENT' });
+        return `${state.pid}\n`;
+      }
+      if (p.endsWith('status.json')) {
+        if (!state.status) throw Object.assign(new Error('no status'), { code: 'ENOENT' });
+        return JSON.stringify(state.status);
+      }
+      throw Object.assign(new Error('unexpected read'), { code: 'ENOENT' });
+    },
+    existsSync: (p) => p === `/proc/${state.pid}` && state.alive,
+  };
+}
+
+module.exports = { jobEnv, readKv, postEnv, fakeFetch, fakeEngine, statusArchive, json, fakeExec, fakeFs };

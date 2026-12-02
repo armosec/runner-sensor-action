@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const { runMain, startTimeout } = require('../src/main');
 const { runPost } = require('../src/post');
-const { jobEnv, readKv, postEnv, fakeFetch, fakeEngine, statusArchive, json } = require('./helpers');
+const { jobEnv, readKv, postEnv, fakeFetch, fakeEngine, statusArchive, json, fakeExec, fakeFs } = require('./helpers');
 
 const hostedVm = { facts: { platform: 'linux' }, dockerSocket: () => '/var/run/docker.sock', inContainer: () => false, randomHex: '0123456789abcdef' };
 
@@ -251,6 +251,54 @@ test('the main and post entry points exit 0 in an empty environment', () => {
     const r = spawnSync(process.execPath, [path.join(__dirname, '..', 'src', file)], { env: { PATH: process.env.PATH }, encoding: 'utf8', timeout: 20000 });
     assert.equal(r.status, 0, `${file}: ${r.stderr}`);
   }
+});
+
+test('plain job with a binary package and sudo: binary delivery, no Docker call; post signals the PID and deletes the key', async () => {
+  const env = archiveEnv({ 'INPUT_SENSOR-BINARY-ARCHIVE': '/tmp/p.tgz', RUNNER_TEMP: require('node:fs').mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'rt-')) });
+  const f = fakeFetch([200]);
+  const api = fakeEngine();
+  const exec = fakeExec();
+  const fsx = fakeFs({ status: { state: 'ready', updatedAt: 'u' } });
+  const r = await runMain(deps(env, f, api, { exec, fsx }));
+  assert.deepEqual(r, { launch: 'starting', started: true, ready: true });
+  assert.equal(api.calls.length, 0);
+  assert.equal(readKv(env.GITHUB_STATE)['delivery-mode'], 'binary');
+  const envWrite = exec.calls.find((c) => c.args.includes('/run/armo-key/agent.env'));
+  assert.match(envWrite.input, /ARMO_DELIVERY_MODE='binary'/);
+  assert.match(envWrite.input, /ARMO_KEY_FILE='\/run\/armo-key\/access-key'/);
+
+  const postExec = fakeExec({ onKill: () => { fsx.state.alive = false; } });
+  await runPost({ env: postEnv(env), fetchImpl: f, api, exec: postExec, fsx });
+  assert.ok(postExec.calls.some((c) => c.args.join(' ') === '-n kill -USR1 4242'));
+  assert.ok(postExec.calls.some((c) => c.args.join(' ') === '-n rm -rf /run/armo-key'));
+  assert.deepEqual(f.posts()[1].body.entries[0].sensor, { state: 'running', lastStatusAt: 'u' });
+});
+
+test('container: job uses the image even with a binary package', async () => {
+  const env = archiveEnv({ 'INPUT_SENSOR-BINARY-ARCHIVE': '/tmp/p.tgz' });
+  const exec = fakeExec();
+  await runMain(deps(env, fakeFetch([200]), fakeEngine(), { exec, fsx: fakeFs({}), inContainer: () => true }));
+  assert.equal(readKv(env.GITHUB_STATE)['delivery-mode'], 'image');
+  assert.equal(exec.calls.length, 0);
+});
+
+test('plain job, binary package, no sudo: falls back to the image', async () => {
+  const env = archiveEnv({ 'INPUT_SENSOR-BINARY-ARCHIVE': '/tmp/p.tgz' });
+  await runMain(deps(env, fakeFetch([200]), fakeEngine(), { exec: fakeExec({ sudo: false }), fsx: fakeFs({}) }));
+  assert.equal(readKv(env.GITHUB_STATE)['delivery-mode'], 'image');
+});
+
+test('plain job, no binary package pinned: the image path (until the artifact ships)', async () => {
+  const env = archiveEnv();
+  const exec = fakeExec();
+  await runMain(deps(env, fakeFetch([200]), fakeEngine(), { exec, versions: { binary: {} } }));
+  assert.equal(readKv(env.GITHUB_STATE)['delivery-mode'], 'image');
+  assert.equal(exec.calls.length, 0);
+});
+
+test('delivery: binary without a package: binary-download-failed', async () => {
+  const r = await runMain(deps(archiveEnv({ INPUT_DELIVERY: 'binary' }), fakeFetch([200]), fakeEngine(), { versions: {} }));
+  assert.equal(r.reason, 'binary-download-failed');
 });
 
 test('post step without a main step does nothing', async () => {

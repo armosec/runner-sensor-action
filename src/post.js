@@ -20,6 +20,7 @@ const gh = require('./gh');
 const identity = require('./identity');
 const report = require('./report');
 const sensor = require('./sensor');
+const binary = require('./binary');
 const docker = require('./docker');
 const ctx = require('./context');
 
@@ -78,7 +79,24 @@ async function runPost(deps) {
   const launch = gh.getState('launch', env);
 
   let s = { state: 'not-launched' };
-  if (launch === 'starting') {
+  if (launch === 'starting' && gh.getState('delivery-mode', env) === 'binary') {
+    const pid = binary.readPid(d.fsx);
+    const status = pid ? binary.readStatus(d.fsx) : undefined;
+    const found = {
+      exists: Boolean(pid),
+      running: binary.alive(pid, d.fsx),
+      status: status && !status.absent ? status : undefined,
+      wasReady: Boolean(gh.getState('ready-at', env)),
+    };
+    s = sensorState(launch, gh.getState('sensor-reason', env), found);
+    if (found.running) {
+      const end = await binary.jobEnd(pid, Math.min(FLUSH_WAIT_MS, left()), d.exec, d.fsx);
+      if (!end.signalled) gh.warning(`ARMO: the job-end signal failed (${end.detail}). The last events can be lost.`);
+      else if (end.exited) gh.info(`ARMO: sensor sent its last events and exited (${(end.waitedMs / 1000).toFixed(1)} s).`);
+      else gh.warning('ARMO: the sensor did not exit within 5 s of the job-end signal. The last events can be lost.');
+    }
+    if (!binary.cleanup(d.exec).key) gh.warning('ARMO: the key file could not be deleted.');
+  } else if (launch === 'starting') {
     const socket = d.dockerSocket();
     const api = d.api || (socket ? docker.connect(socket) : undefined);
     let found = { exists: false };

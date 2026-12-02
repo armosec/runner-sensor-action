@@ -29,7 +29,11 @@ inputs:
     required: false
     default: ${{ job.check_run_id }}
   sensor-image:
-    description: Sensor image, pinned by digest (<image>@sha256:<digest>). Each action release sets the default once the sensor artifact is published.
+    description: Sensor image, pinned by digest (<image>@sha256:<digest>). Empty uses the image that sensor-artifact.json pins.
+    required: false
+    default: ''
+  sensor-binary-archive:
+    description: Test only. Path to a sensor binary package (tar.gz with host-agent, config.json, ig-config.yaml). Used instead of the pinned binary.
     required: false
     default: ''
   sensor-image-archive:

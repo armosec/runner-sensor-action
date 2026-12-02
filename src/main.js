@@ -16,7 +16,10 @@ if (require.main === module) {
 }
 
 const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const gh = require('./gh');
+const binary = require('./binary');
 const identity = require('./identity');
 const report = require('./report');
 const sensor = require('./sensor');
@@ -24,6 +27,7 @@ const docker = require('./docker');
 const ctx = require('./context');
 
 const DISCOVERY_TIMEOUT_MS = 5000;
+const VERSIONS_FILE = path.join(__dirname, '..', 'sensor-artifact.json');
 
 // Returns the path of the Docker socket, or '' when there is none.
 function dockerSocket() {
@@ -56,6 +60,9 @@ async function runMain(deps) {
       env: process.env,
       fetchImpl: globalThis.fetch,
       api: undefined, // Docker Engine API; built from the socket when absent
+      exec: undefined, // child processes of the binary path (sudo, tar)
+      fsx: undefined, // file reads of the binary path (/proc, status file)
+      versions: undefined, // sensor-artifact.json
       facts: undefined,
       dockerSocket,
       inContainer,
@@ -78,7 +85,9 @@ async function runMain(deps) {
   const timeoutSec = startTimeout(gh.getInput('start-timeout', env));
   const deadlineAt = startedMs + timeoutSec * 1000;
   const left = () => Math.max(1000, deadlineAt - d.now());
-  const image = gh.getInput('sensor-image', env);
+  // The release pins the sensor artifact (design D10); inputs override it for tests.
+  const versions = d.versions || binary.readVersions(VERSIONS_FILE);
+  const image = gh.getInput('sensor-image', env) || versions.image || '';
   const archive = gh.getInput('sensor-image-archive', env);
   const keyInEnv = gh.getBooleanInput('key-in-env', false, env);
   const ci = identity.readCiIdentity(env, gh.getInput('check-run-id', env));
@@ -168,22 +177,28 @@ async function runMain(deps) {
   };
   if (credentialRejected) return fail('no-credential', 'ARMO rejected the credential');
 
-  // 4. Start: the image through the Docker Engine API (design section 3).
-  // The sudo binary needs a binary package of the sensor artifact; not published yet.
-  if (delivery === 'binary') return fail('binary-download-failed', 'the binary delivery is not available yet');
-  if (!socket) return fail('docker-missing', 'no Docker socket, and the binary delivery is not available yet');
-  const api = d.api || docker.connect(socket);
-  const pinged = await sensor.ping(api, Math.min(5000, left()));
-  if (!pinged.ok) return fail('docker-missing', pinged.detail);
-  gh.saveState('delivery-mode', 'image', env);
-
-  const prepared = await sensor.prepareImage(api, { image, archive, timeoutMs: left() });
-  if (!prepared.ok) return fail(prepared.reason, prepared.detail);
-  gh.saveState('sensor-ref', prepared.sensorRef || '', env);
-  if (prepared.noId) gh.warning('ARMO: the sensor image ID could not be read. The report has no sensor reference.');
-  if (!archive && !image.includes('@sha256:')) {
-    gh.warning('sensor-image is not pinned by digest. Pin it as <image>@sha256:<digest>.');
+  // 4. Pick the way (design D2, plan 23.12): the sudo binary on a plain job,
+  // the image through the Docker Engine API in a `container:` job. The binary
+  // needs a published binary package; until then a plain job uses the image.
+  const inJobContainer = d.inContainer();
+  const arch = identity.normaliseArch(env.RUNNER_ARCH, process.arch === 'x64' ? 'x64' : process.arch);
+  const artifact = binary.artifactFor(arch, versions, gh.getInput('sensor-binary-archive', env));
+  let mode;
+  if (delivery === 'image' || inJobContainer) {
+    mode = 'image';
+  } else if (delivery === 'binary') {
+    if (!artifact) return fail('binary-download-failed', 'no binary package is pinned for this action release');
+    if (!binary.sudoOk(d.exec)) return fail('unknown', 'sudo is not allowed on this runner');
+    mode = 'binary';
+  } else if (artifact && binary.sudoOk(d.exec)) {
+    mode = 'binary';
+  } else {
+    mode = 'image';
   }
+  if (mode === 'image' && !socket) {
+    return fail('docker-missing', 'no Docker socket, and no binary package with sudo');
+  }
+  gh.saveState('delivery-mode', mode, env);
 
   // The agent's whole environment (design D8 and section 6). Nothing is
   // inherited from the job.
@@ -191,10 +206,9 @@ async function runMain(deps) {
     ARMO_RUNNER_MODE: 'github-hosted',
     ARMO_UNIT_ID: unitId,
     ARMO_CI: JSON.stringify(ci),
-    ARMO_DELIVERY_MODE: 'image',
-    ARMO_SENSOR_REF: prepared.sensorRef,
+    ARMO_DELIVERY_MODE: mode,
     ARMO_ACTION_STARTED_AT: stepStartedAt,
-    ARMO_KEY_FILE: sensor.KEY_FILE,
+    ARMO_KEY_FILE: mode === 'image' ? sensor.KEY_FILE : binary.KEY_FILE,
     ARMO_STARTUP_GRACE: '2s',
     // Read by the host agent today.
     NODE_NAME: ctx.nodeName(),
@@ -206,12 +220,36 @@ async function runMain(deps) {
     // the environment. Never use it with a real key outside tests.
     agentEnv.X_API_KEY = accessKey;
   }
-  const started = await sensor.startContainer(api, { image: prepared.image, env: agentEnv, accessKey, timeoutMs: left() });
-  if (!started.ok) return fail(started.reason, started.detail);
-  gh.info(`ARMO: sensor container ${started.containerId} started.`);
 
-  // 5. Wait for ready, inside the deadline.
-  const ready = await sensor.waitReady(api, { deadlineAt }, d.now);
+  let ready;
+  if (mode === 'binary') {
+    const got = await binary.download(artifact, path.join(env.RUNNER_TEMP || os.tmpdir(), 'armo-sensor'), d.fetchImpl, left());
+    if (!got.ok) return fail(got.reason, got.detail);
+    agentEnv.ARMO_SENSOR_REF = artifact.sha256 ? `sha256:${artifact.sha256}` : undefined;
+    gh.saveState('sensor-ref', agentEnv.ARMO_SENSOR_REF || '', env);
+    const started = binary.start({ file: got.file, env: agentEnv, accessKey, workDir: env.RUNNER_TEMP || os.tmpdir() }, d.exec);
+    if (!started.ok) return fail(started.reason, started.detail);
+    gh.info('ARMO: sensor binary started.');
+    ready = await binary.waitReady({ deadlineAt }, d.exec, d.fsx, d.now);
+  } else {
+    const api = d.api || docker.connect(socket);
+    const pinged = await sensor.ping(api, Math.min(5000, left()));
+    if (!pinged.ok) return fail('docker-missing', pinged.detail);
+    const prepared = await sensor.prepareImage(api, { image, archive, timeoutMs: left() });
+    if (!prepared.ok) return fail(prepared.reason, prepared.detail);
+    agentEnv.ARMO_SENSOR_REF = prepared.sensorRef;
+    gh.saveState('sensor-ref', prepared.sensorRef || '', env);
+    if (prepared.noId) gh.warning('ARMO: the sensor image ID could not be read. The report has no sensor reference.');
+    if (!archive && !image.includes('@sha256:')) {
+      gh.warning('sensor-image is not pinned by digest. Pin it as <image>@sha256:<digest>.');
+    }
+    const started = await sensor.startContainer(api, { image: prepared.image, env: agentEnv, accessKey, timeoutMs: left() });
+    if (!started.ok) return fail(started.reason, started.detail);
+    gh.info(`ARMO: sensor container ${started.containerId} started.`);
+    ready = await sensor.waitReady(api, { deadlineAt }, d.now);
+  }
+
+  // 5. Ready, inside the deadline.
   if (ready.ready) {
     const at = new Date(d.now()).toISOString();
     gh.saveState('ready-at', at, env);

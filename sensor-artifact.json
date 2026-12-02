@@ -1,0 +1,5 @@
+{
+  "comment": "The sensor artifact that this action release runs (design D10). Filled when the pinned sensor artifact (SUB-10388) is published. binary.<x64|arm64>: a tar.gz with host-agent, config.json and ig-config.yaml.",
+  "image": "",
+  "binary": {}
+}

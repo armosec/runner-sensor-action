@@ -1,187 +1,291 @@
 'use strict';
-// Starts and inspects the ARMO host agent image through the Docker socket
-// (plan section 19: the image is the default delivery). Every Docker call has
-// a time limit and never throws: it returns { ok, ... } so the caller can fail
-// open.
+// Starts, reads and stops the ARMO host agent image through the Docker Engine
+// API (action design, sections 3 and 6). Every call has a time limit and never
+// throws: it returns { ok, ... } so the caller can fail open.
+//
+// `api` is docker.connect(socketPath), or a fake in the tests.
 
-const { spawnSync } = require('node:child_process');
+const docker = require('./docker');
 
 const CONTAINER = 'armo-sensor';
 const STATE_VOLUME = 'armo-sensor-state';
-// The agent writes this line when its eBPF tracers are ready (rehearsal of
-// 2026-12-01). Interim readiness signal until the agent writes a status file.
+const KEY_VOLUME = 'armo-sensor-key';
+const KEY_DIR = '/run/armo-key';
+const KEY_FILE = `${KEY_DIR}/access-key`;
+const STATUS_FILE = '/run/armo/runner-sensor/status.json';
+// The agent without runner mode writes this line when its tracers are ready
+// (rehearsal of 2026-12-01). Used only when there is no status file.
 const DEFAULT_READY_PATTERN = 'started open tracing';
 
-function defaultRun(args, opts) {
-  const r = spawnSync('docker', args, {
-    encoding: 'utf8',
-    timeout: (opts && opts.timeoutMs) || 30000,
-    env: (opts && opts.env) || process.env,
-    maxBuffer: 64 * 1024 * 1024,
-  });
-  return {
-    status: r.status,
-    stdout: r.stdout || '',
-    stderr: r.stderr || '',
-    timedOut: Boolean(r.error && r.error.code === 'ETIMEDOUT'),
-    error: r.error ? String(r.error.code || r.error.message) : undefined,
-  };
+function short(err) {
+  if (!err) return 'unknown error';
+  if (err.code) return String(err.code);
+  return String(err.message || err).split('\n')[0].slice(0, 200);
 }
 
-function firstLine(s) {
-  return String(s || '').trim().split('\n')[0].slice(0, 300);
+function apiError(res) {
+  let msg = '';
+  try {
+    msg = JSON.parse(res.body.toString('utf8')).message || '';
+  } catch (err) {
+    msg = res.body.toString('utf8');
+  }
+  return `HTTP ${res.status}${msg ? `: ${msg.split('\n')[0].slice(0, 200)}` : ''}`;
 }
 
-function dockerAvailable(run) {
-  const r = (run || defaultRun)(['version', '--format', '{{.Server.Version}}'], { timeoutMs: 15000 });
-  if (r.status === 0 && r.stdout.trim()) return { ok: true, version: r.stdout.trim() };
-  return { ok: false, detail: firstLine(r.stderr) || r.error || 'docker is not available' };
+async function ping(api, timeoutMs) {
+  try {
+    const res = await api.request('GET', '/_ping', { timeoutMs: timeoutMs || 5000 });
+    return res.status === 200 ? { ok: true } : { ok: false, detail: apiError(res) };
+  } catch (err) {
+    return { ok: false, detail: short(err) };
+  }
 }
 
-// Loads the image from a local archive (test builds) or pulls it by reference.
+// The Engine API streams JSON lines; an `error` field means failure.
+function streamError(body) {
+  for (const line of body.toString('utf8').split('\n')) {
+    if (!line.trim()) continue;
+    try {
+      const o = JSON.parse(line);
+      if (o.error) return String(o.error).slice(0, 200);
+    } catch (err) {
+      // not JSON: ignore
+    }
+  }
+  return undefined;
+}
+
+function splitRef(image) {
+  const at = image.indexOf('@');
+  if (at > 0) return { fromImage: image.slice(0, at), tag: image.slice(at + 1) };
+  const slash = image.lastIndexOf('/');
+  const colon = image.lastIndexOf(':');
+  if (colon > slash) return { fromImage: image.slice(0, colon), tag: image.slice(colon + 1) };
+  return { fromImage: image, tag: 'latest' };
+}
+
+// Loads the image from a local archive (test builds) or pulls it.
 // The archive wins when both are given. Returns { ok, image, sensorRef } or
 // { ok: false, reason, detail }.
-function prepareImage({ image, archive, timeoutMs }, run) {
-  const exec = run || defaultRun;
+async function prepareImage(api, { image, archive, timeoutMs }) {
+  const fail = (detail) => ({ ok: false, reason: 'image-pull-failed', detail });
   let ref;
   let digest;
-  if (archive) {
-    const r = exec(['load', '--input', archive], { timeoutMs });
-    if (r.status !== 0) {
-      return { ok: false, reason: 'image-pull-failed', detail: r.timedOut ? 'docker load timed out' : firstLine(r.stderr) };
+  try {
+    if (archive) {
+      const res = await api.request('POST', '/images/load?quiet=1', { file: archive, timeoutMs });
+      if (res.status !== 200) return fail(apiError(res));
+      const err = streamError(res.body);
+      if (err) return fail(err);
+      const m = res.body.toString('utf8').match(/Loaded image(?: ID)?: ([^\s"\\]+)/);
+      if (!m) return fail('the image archive held no image');
+      ref = m[1];
+    } else if (image) {
+      const q = new URLSearchParams(splitRef(image));
+      const res = await api.request('POST', `/images/create?${q}`, { timeoutMs });
+      if (res.status !== 200) return fail(apiError(res));
+      const err = streamError(res.body);
+      if (err) return fail(err);
+      ref = image;
+      if (image.includes('@sha256:')) digest = image.slice(image.indexOf('@') + 1);
+    } else {
+      return fail('no sensor image is set (input sensor-image)');
     }
-    const m = r.stdout.match(/Loaded image(?: ID)?: (\S+)/);
-    if (!m) return { ok: false, reason: 'image-pull-failed', detail: 'docker load printed no image' };
-    ref = m[1];
-  } else if (image) {
-    const r = exec(['pull', '--quiet', image], { timeoutMs });
-    if (r.status !== 0) {
-      return { ok: false, reason: 'image-pull-failed', detail: r.timedOut ? 'docker pull timed out' : firstLine(r.stderr) };
-    }
-    ref = image;
-    if (image.includes('@sha256:')) digest = image.slice(image.indexOf('@') + 1);
-  } else {
-    return { ok: false, reason: 'image-pull-failed', detail: 'no sensor image or image archive was given' };
+    const res = await api.request('GET', `/images/${encodeURIComponent(ref)}/json`, { timeoutMs: 15000 });
+    const id = res.status === 200 ? JSON.parse(res.body.toString('utf8')).Id : undefined;
+    return { ok: true, image: ref, sensorRef: digest || id };
+  } catch (err) {
+    return fail(short(err));
   }
-  const inspect = exec(['image', 'inspect', '--format', '{{.Id}}', ref], { timeoutMs: 15000 });
-  const id = inspect.status === 0 ? inspect.stdout.trim() : undefined;
-  return { ok: true, image: ref, sensorRef: digest || id };
 }
 
 // The documented flags of the host agent image
-// (private-node-agent docs/features/host-agent-container-image.md), as used in
-// the rehearsal, with one change: no restart policy. One agent run serves one
-// job, and a restart would hide a crash (Docker reports a restarting container
-// as running). Values pass by name (-e NAME), so no value is on the command line.
-function runArgs(image, envNames, socketPath) {
-  const args = [
-    'run', '--detach', '--name', CONTAINER,
-    '--read-only', '--privileged', '--pid=host', '--network=host', '--stop-timeout=30',
-    '--mount', 'type=bind,src=/,dst=/host,readonly',
-    '--mount', 'type=bind,src=/proc,dst=/proc,readonly,bind-recursive=readonly,bind-propagation=rprivate',
-    '--mount', 'type=bind,src=/sys,dst=/sys,readonly,bind-recursive=readonly,bind-propagation=rprivate',
-    '--mount', 'type=bind,src=/sys/fs/bpf,dst=/sys/fs/bpf,bind-propagation=rprivate',
-    '--mount', 'type=bind,src=/sys/kernel/debug,dst=/sys/kernel/debug,bind-propagation=rprivate',
-    '--mount', 'type=bind,src=/sys/kernel/tracing,dst=/sys/kernel/tracing,bind-propagation=rprivate',
-    '--mount', `type=bind,src=${socketPath || '/var/run/docker.sock'},dst=/run/docker.sock,readonly`,
-    '--mount', `type=volume,src=${STATE_VOLUME},dst=/var/lib/host-agent`,
-    '--tmpfs', '/tmp:rw,nosuid,nodev,mode=1777',
-  ];
-  for (const name of envNames) args.push('-e', name);
-  args.push(image);
-  return args;
+// (private-node-agent docs/features/host-agent-container-image.md) as an
+// Engine API body, with: no restart policy (one run per job; a restart would
+// hide a crash), an init process (the agent is not PID 1, so it gets the
+// job-end signal), the key in a volume, /run/armo from the host for the
+// status file. Host paths are resolved on the host, also in a `container:` job.
+function createBody(image, env) {
+  const ro = { Propagation: 'rprivate', ReadOnlyForceRecursive: true };
+  return {
+    Image: image,
+    Env: Object.entries(env)
+      .filter(([, v]) => v !== undefined && v !== '')
+      .map(([k, v]) => `${k}=${v}`),
+    StopTimeout: 30,
+    HostConfig: {
+      Privileged: true,
+      PidMode: 'host',
+      NetworkMode: 'host',
+      ReadonlyRootfs: true,
+      Init: true,
+      Binds: ['/run/armo:/run/armo'],
+      Tmpfs: { '/tmp': 'rw,nosuid,nodev,mode=1777' },
+      Mounts: [
+        { Type: 'bind', Source: '/', Target: '/host', ReadOnly: true },
+        { Type: 'bind', Source: '/proc', Target: '/proc', ReadOnly: true, BindOptions: ro },
+        { Type: 'bind', Source: '/sys', Target: '/sys', ReadOnly: true, BindOptions: ro },
+        { Type: 'bind', Source: '/sys/fs/bpf', Target: '/sys/fs/bpf', BindOptions: { Propagation: 'rprivate' } },
+        { Type: 'bind', Source: '/sys/kernel/debug', Target: '/sys/kernel/debug', BindOptions: { Propagation: 'rprivate' } },
+        { Type: 'bind', Source: '/sys/kernel/tracing', Target: '/sys/kernel/tracing', BindOptions: { Propagation: 'rprivate' } },
+        { Type: 'bind', Source: '/var/run/docker.sock', Target: '/run/docker.sock', ReadOnly: true },
+        { Type: 'volume', Source: STATE_VOLUME, Target: '/var/lib/host-agent' },
+        { Type: 'volume', Source: KEY_VOLUME, Target: KEY_DIR },
+      ],
+    },
+  };
 }
 
-function startContainer(image, containerEnv, run, socketPath) {
-  const names = Object.keys(containerEnv).filter((k) => containerEnv[k] !== undefined && containerEnv[k] !== '');
-  const env = Object.assign({}, process.env);
-  for (const k of names) env[k] = String(containerEnv[k]);
-  const r = (run || defaultRun)(runArgs(image, names, socketPath), { timeoutMs: 60000, env });
-  if (r.status === 0) return { ok: true, containerId: r.stdout.trim().slice(0, 12) };
-  return { ok: false, reason: 'unknown', detail: r.timedOut ? 'docker run timed out' : firstLine(r.stderr) };
-}
-
-// Returns { exists, running, exitCode, restarts, startedAt, finishedAt }.
-// A restarting container is not running: it crashed at least once.
-function inspectContainer(run, timeoutMs) {
-  const r = (run || defaultRun)(
-    ['inspect', '--format', '{{json .State}}|{{.RestartCount}}', CONTAINER],
-    { timeoutMs: timeoutMs || 15000 },
-  );
-  if (r.timedOut) return { exists: undefined, timedOut: true };
-  if (r.status !== 0) return { exists: false };
-  const [stateJson, restarts] = r.stdout.trim().split('|');
+// Creates the container, copies the key file into it (root-only, mode 0400),
+// and starts it. The key is never in the container's environment.
+async function startContainer(api, { image, env, accessKey, timeoutMs }) {
+  const t = timeoutMs || 30000;
   try {
-    const s = JSON.parse(stateJson);
+    const created = await api.request('POST', `/containers/create?name=${CONTAINER}`, { json: createBody(image, env), timeoutMs: t });
+    if (created.status !== 201) return { ok: false, reason: 'unknown', detail: `create: ${apiError(created)}` };
+    const id = JSON.parse(created.body.toString('utf8')).Id;
+    if (accessKey) {
+      const put = await api.request('PUT', `/containers/${id}/archive?path=${encodeURIComponent(KEY_DIR)}`, {
+        buffer: docker.tarOneFile('access-key', accessKey, 0o400),
+        timeoutMs: t,
+      });
+      if (put.status !== 200) {
+        await api.request('DELETE', `/containers/${id}?force=1`, { timeoutMs: t }).catch(() => {});
+        return { ok: false, reason: 'unknown', detail: `key file: ${apiError(put)}` };
+      }
+    }
+    const started = await api.request('POST', `/containers/${id}/start`, { timeoutMs: t });
+    if (started.status !== 204 && started.status !== 304) {
+      return { ok: false, reason: 'unknown', detail: `start: ${apiError(started)}` };
+    }
+    return { ok: true, containerId: id.slice(0, 12) };
+  } catch (err) {
+    return { ok: false, reason: 'unknown', detail: short(err) };
+  }
+}
+
+// Returns { exists, running, exitCode, timedOut? }. A restarting container is not running.
+async function inspectContainer(api, timeoutMs) {
+  try {
+    const res = await api.request('GET', `/containers/${CONTAINER}/json`, { timeoutMs: timeoutMs || 15000 });
+    if (res.status === 404) return { exists: false };
+    if (res.status !== 200) return { exists: undefined, timedOut: true };
+    const s = JSON.parse(res.body.toString('utf8')).State || {};
     return {
       exists: true,
       running: Boolean(s.Running) && !s.Restarting,
       exitCode: typeof s.ExitCode === 'number' ? s.ExitCode : undefined,
-      restarts: Number(restarts) || 0,
-      startedAt: s.StartedAt,
-      finishedAt: s.FinishedAt,
     };
   } catch (err) {
-    return { exists: true, running: false };
+    return { exists: undefined, timedOut: true };
   }
 }
 
-// Stops the agent at the end of the job so it can flush its last events.
-// `docker stop` sends SIGTERM and waits up to flushSec, then kills. The agent's
-// bounded last flush (contract 16.5) runs on SIGTERM. Returns { ok, waitedMs, detail? }.
-function stopContainer(flushSec, run, nowFn) {
-  const now = nowFn || Date.now;
-  const start = now();
-  const r = (run || defaultRun)(
-    ['stop', '--time', String(flushSec), CONTAINER],
-    { timeoutMs: (flushSec + 10) * 1000 },
-  );
-  if (r.status === 0) return { ok: true, waitedMs: now() - start };
-  return { ok: false, waitedMs: now() - start, detail: r.timedOut ? 'docker stop timed out' : firstLine(r.stderr) };
+// The agent's status file (action design, section 6), read through the
+// archive API, so it works in a `container:` job too. undefined when absent.
+async function readStatus(api, timeoutMs) {
+  try {
+    const res = await api.request('GET', `/containers/${CONTAINER}/archive?path=${encodeURIComponent(STATUS_FILE)}`, { timeoutMs: timeoutMs || 5000 });
+    if (res.status !== 200) return undefined;
+    const content = docker.untarFirstFile(res.body);
+    return content ? JSON.parse(content.toString('utf8')) : undefined;
+  } catch (err) {
+    return undefined;
+  }
 }
 
-function logsContain(pattern, run, timeoutMs) {
-  const r = (run || defaultRun)(['logs', '--tail', '5000', CONTAINER], { timeoutMs });
-  return r.status === 0 && (r.stdout + r.stderr).includes(pattern);
+async function logsContain(api, pattern, timeoutMs) {
+  try {
+    const res = await api.request('GET', `/containers/${CONTAINER}/logs?stdout=1&stderr=1&tail=5000`, { timeoutMs });
+    return res.status === 200 && res.body.includes(pattern);
+  } catch (err) {
+    return false;
+  }
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-// Waits until the agent is ready, the container stops, or the time limit ends.
-// Each Docker call gets only the time that is left. Returns
-// { ready, reason?, exitCode?, waitedMs }.
-async function waitReady({ timeoutMs, pattern, pollMs }, run, nowFn) {
+// Waits until the agent is ready, fails, or the deadline passes.
+// Ready = status file `ready`, or (an agent without runner mode) the log line.
+// Returns { ready, reason?, exitCode?, waitedMs }.
+async function waitReady(api, { deadlineAt, pattern, pollMs }, nowFn) {
   const now = nowFn || Date.now;
   const start = now();
-  const deadline = start + timeoutMs;
-  const poll = pollMs || 2000;
-  const left = () => Math.max(5000, deadline - now());
+  const poll = pollMs || 1000;
+  const left = () => Math.max(1000, deadlineAt - now());
   for (;;) {
-    const st = inspectContainer(run, left());
-    if (st.timedOut) {
-      // Docker was slow, not the sensor: the state is unknown, so do not call it exited.
-      if (now() >= deadline) return { ready: false, reason: 'start-timeout', waitedMs: now() - start };
-      await sleep(Math.min(poll, Math.max(0, deadline - now())));
-      continue;
+    const st = await inspectContainer(api, left());
+    if (!st.timedOut) {
+      if (!st.exists || !st.running) {
+        return { ready: false, reason: 'sensor-exited', exitCode: st.exitCode, waitedMs: now() - start };
+      }
+      const status = await readStatus(api, left());
+      if (status && status.state === 'ready') return { ready: true, waitedMs: now() - start, status };
+      if (status && status.state === 'error') {
+        return { ready: false, reason: status.error === 'probes-failed' ? 'probes-failed' : 'unknown', waitedMs: now() - start, status };
+      }
+      if (!status && await logsContain(api, pattern || DEFAULT_READY_PATTERN, left())) {
+        return { ready: true, waitedMs: now() - start };
+      }
     }
-    if (!st.exists || !st.running) {
-      return { ready: false, reason: 'sensor-exited', exitCode: st.exitCode, waitedMs: now() - start };
-    }
-    if (now() >= deadline) return { ready: false, reason: 'start-timeout', waitedMs: now() - start };
-    if (logsContain(pattern || DEFAULT_READY_PATTERN, run, left())) return { ready: true, waitedMs: now() - start };
-    if (now() >= deadline) return { ready: false, reason: 'start-timeout', waitedMs: now() - start };
-    await sleep(Math.min(poll, Math.max(0, deadline - now())));
+    if (now() >= deadlineAt) return { ready: false, reason: 'start-timeout', waitedMs: now() - start };
+    await sleep(Math.min(poll, Math.max(0, deadlineAt - now())));
   }
+}
+
+// The job-end signal (action design, section 6): SIGUSR1 means "flush and exit
+// with unit-ended". Waits up to waitMs for the agent to exit.
+// Returns { signalled, exited, waitedMs, detail? }.
+async function jobEnd(api, waitMs, nowFn) {
+  const now = nowFn || Date.now;
+  const start = now();
+  try {
+    const kill = await api.request('POST', `/containers/${CONTAINER}/kill?signal=SIGUSR1`, { timeoutMs: 5000 });
+    if (kill.status !== 204) return { signalled: false, exited: false, waitedMs: now() - start, detail: apiError(kill) };
+  } catch (err) {
+    return { signalled: false, exited: false, waitedMs: now() - start, detail: short(err) };
+  }
+  try {
+    const res = await api.request('POST', `/containers/${CONTAINER}/wait?condition=not-running`, { timeoutMs: waitMs });
+    return { signalled: true, exited: res.status === 200, waitedMs: now() - start };
+  } catch (err) {
+    return { signalled: true, exited: false, waitedMs: now() - start };
+  }
+}
+
+// Removes the container and the key volume, so the key file is gone.
+async function cleanup(api) {
+  const out = { container: false, key: false };
+  try {
+    const r = await api.request('DELETE', `/containers/${CONTAINER}?force=1`, { timeoutMs: 5000 });
+    out.container = r.status === 204 || r.status === 404;
+  } catch (err) {
+    // fail open
+  }
+  try {
+    const r = await api.request('DELETE', `/volumes/${KEY_VOLUME}?force=1`, { timeoutMs: 5000 });
+    out.key = r.status === 204 || r.status === 404;
+  } catch (err) {
+    // fail open
+  }
+  return out;
 }
 
 module.exports = {
   CONTAINER,
+  KEY_FILE,
+  KEY_VOLUME,
+  STATUS_FILE,
   DEFAULT_READY_PATTERN,
-  dockerAvailable,
+  ping,
+  splitRef,
   prepareImage,
-  runArgs,
+  createBody,
   startContainer,
   inspectContainer,
-  stopContainer,
+  readStatus,
   waitReady,
+  jobEnd,
+  cleanup,
 };

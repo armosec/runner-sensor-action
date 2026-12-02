@@ -16,36 +16,38 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: armosec-token-health-st/runner-sensor-action@<commit SHA>
+        continue-on-error: true
+        timeout-minutes: 2
         with:
           account-id: ${{ secrets.ARMO_ACCOUNT_ID }}
           access-key: ${{ secrets.ARMO_ACCESS_KEY }}
-          check-run-id: ${{ job.check_run_id }}
       - uses: actions/checkout@v4
       # your steps
 ```
 
-Pin the action by commit SHA.
+Pin the action by commit SHA. `continue-on-error` and `timeout-minutes` make sure that even a
+problem outside the action's code cannot fail or hold the job.
 
 ## Inputs
 
 | Input | Default | Meaning |
 |---|---|---|
-| `account-id` | - | ARMO account ID. Store it as a secret |
 | `access-key` | - | ARMO agent access key. Store it as a secret |
-| `api-url` | `api.armosec.io` | ARMO API host |
-| `sensor-image` | - | Sensor image, pinned by digest |
-| `sensor-image-archive` | - | Path to an image archive, for test builds |
-| `check-run-id` | - | Pass `${{ job.check_run_id }}` |
+| `account-id` | - | ARMO account ID. Store it as a secret |
+| `api-url` | `api.armosec.io` | ARMO API host of your region. Only ARMO API hosts are allowed |
 | `enabled` | `true` | `false` turns the sensor off and still reports that the step ran |
-| `wait-for-ready` | `true` | Wait until the sensor is ready |
-| `start-timeout-seconds` | `60` | Longest wait for the sensor |
+| `delivery` | `auto` | `auto`, `image` or `binary` |
+| `start-timeout` | `45` | Seconds for the whole step, including the wait until the sensor is ready |
+| `check-run-id` | the job's ID | Leave the default |
+| `sensor-image` | - | Sensor image, pinned by digest |
+| `sensor-image-archive`, `key-in-env` | - | Test only |
 
-Outputs: `unit-id`, `sensor-state` (`running`, `exited`, `never-started`, `not-launched`).
+Outputs: `status` (`protected`, `not-protected`, `skipped`), `reason`, `unit-id`.
 
 ## Supported runners
 
-GitHub-hosted Linux runners with Docker. The action skips Windows, macOS, self-hosted runners
-and `ubuntu-slim`, with a notice.
+GitHub-hosted Linux runners with Docker, also `container:` jobs. The action skips Windows, macOS,
+self-hosted runners and `ubuntu-slim`, with a notice.
 
 ## Limits
 

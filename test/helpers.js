@@ -2,6 +2,7 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const docker = require('../src/docker');
 
 // A job environment with fake GitHub values (RFC 2606 names only).
 function jobEnv(extra) {
@@ -30,8 +31,7 @@ function jobEnv(extra) {
       RUNNER_ARCH: 'X64',
       'INPUT_ACCOUNT-ID': 'test-account-0001',
       'INPUT_ACCESS-KEY': 'test-key-0001',
-      'INPUT_API-URL': 'api.example.com',
-      'INPUT_END-GRACE-SECONDS': '0',
+      'INPUT_API-URL': 'api-test.armosec.io',
     },
     files,
     extra || {},
@@ -62,7 +62,7 @@ function fakeFetch(statuses) {
   const fn = async (url, opts) => {
     calls.push({ url, opts });
     if (url.endsWith('/api/v1/servicediscovery')) {
-      return { ok: true, status: 200, json: async () => ({ response: { 'event-receiver-http': 'https://report.example.com/' } }) };
+      return { ok: true, status: 200, json: async () => ({ response: { 'event-receiver-http': 'https://report-test.armosec.io/' } }) };
     }
     const s = queue.length > 1 ? queue.shift() : queue[0];
     if (s === 'throw') throw new Error('network down');
@@ -73,29 +73,48 @@ function fakeFetch(statuses) {
   return fn;
 }
 
-// A fake docker. `script` maps the first argument (or "image inspect") to a result.
-function fakeDocker(script) {
+const json = (status, obj) => ({ status, body: Buffer.from(JSON.stringify(obj)) });
+
+// A fake Docker Engine API. `routes` maps "METHOD /path-prefix" to a response
+// ({ status, body }), a function (path, opts, calls) => response, or 'throw'.
+// The longest matching prefix wins.
+function fakeEngine(routes) {
   const calls = [];
-  const run = (args, opts) => {
-    calls.push({ args, env: opts && opts.env });
-    const key = args[0] === 'image' ? 'image inspect' : args[0];
-    const r = typeof script[key] === 'function' ? script[key](args, calls) : script[key];
-    return Object.assign({ status: 0, stdout: '', stderr: '' }, r || {});
+  const table = Object.assign({
+    'GET /_ping': { status: 200, body: Buffer.from('OK') },
+    'POST /images/load': { status: 200, body: Buffer.from('{"stream":"Loaded image: host-agent:test\\n"}\n') },
+    'POST /images/create': { status: 200, body: Buffer.from('{"status":"Downloaded"}\n') },
+    'GET /images/': json(200, { Id: 'sha256:' + '1'.repeat(64) }),
+    'POST /containers/create': json(201, { Id: 'abcdef1234567890abcdef' }),
+    'PUT /containers/': { status: 200, body: Buffer.alloc(0) },
+    'POST /containers/abcdef1234567890abcdef/start': { status: 204, body: Buffer.alloc(0) },
+    'GET /containers/armo-sensor/json': json(200, { State: { Running: true, ExitCode: 0 } }),
+    'GET /containers/armo-sensor/archive': { status: 404, body: Buffer.alloc(0) },
+    'GET /containers/armo-sensor/logs': { status: 200, body: Buffer.from('starting\nstarted open tracing\n') },
+    'POST /containers/armo-sensor/kill': { status: 204, body: Buffer.alloc(0) },
+    'POST /containers/armo-sensor/wait': json(200, { StatusCode: 0 }),
+    'DELETE /containers/': { status: 204, body: Buffer.alloc(0) },
+    'DELETE /volumes/': { status: 204, body: Buffer.alloc(0) },
+  }, routes || {});
+  const keys = Object.keys(table).sort((a, b) => b.length - a.length);
+  return {
+    calls,
+    request: async (method, p, opts) => {
+      calls.push({ method, path: p, opts: opts || {} });
+      const key = keys.find((k) => {
+        const [m, prefix] = k.split(' ');
+        return m === method && p.startsWith(prefix);
+      });
+      const r = key ? table[key] : { status: 404, body: Buffer.alloc(0) };
+      if (r === 'throw') throw Object.assign(new Error('connect ENOENT'), { code: 'ENOENT' });
+      return typeof r === 'function' ? r(p, opts, calls) : r;
+    },
   };
-  run.calls = calls;
-  return run;
 }
 
-function healthyDocker(overrides) {
-  return fakeDocker(Object.assign({
-    version: { stdout: '28.0.4\n' },
-    load: { stdout: 'Loaded image: host-agent:test\n' },
-    pull: { stdout: 'ok\n' },
-    'image inspect': { stdout: 'sha256:1111111111111111111111111111111111111111111111111111111111111111\n' },
-    run: { stdout: 'abcdef1234567890\n' },
-    inspect: { stdout: '{"Running":true,"ExitCode":0,"StartedAt":"2026-12-01T10:00:00Z"}|0\n' },
-    logs: { stdout: 'starting\nstarted open tracing\n' },
-  }, overrides || {}));
+// A status file as the archive API returns it.
+function statusArchive(obj) {
+  return { status: 200, body: docker.tarOneFile('status.json', JSON.stringify(obj), 0o644) };
 }
 
-module.exports = { jobEnv, readKv, postEnv, fakeFetch, fakeDocker, healthyDocker };
+module.exports = { jobEnv, readKv, postEnv, fakeFetch, fakeEngine, statusArchive, json };

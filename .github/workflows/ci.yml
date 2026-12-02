@@ -27,7 +27,9 @@ jobs:
         uses: ./
       - name: Check that nothing started
         env:
-          STATE: ${{ steps.sensor.outputs.sensor-state }}
+          STATUS: ${{ steps.sensor.outputs.status }}
+          REASON: ${{ steps.sensor.outputs.reason }}
         run: |
-          test "$STATE" = "not-launched"
-          test -z "$(docker ps -q --filter name=armo-sensor)"
+          test "$STATUS" = "not-protected"
+          test "$REASON" = "no-credential"
+          test -z "$(docker ps -aq --filter name=armo-sensor)"

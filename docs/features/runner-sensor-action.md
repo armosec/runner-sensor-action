@@ -3,13 +3,14 @@ type: reality
 status: active
 owner: armosec
 scope: repo
-origin_project: shared-designs-and-docs/projects/epics/github-runners-protection/sensor-backend-contract.md
+origin_project: shared-designs-and-docs/projects/epics/github-runners-protection/action-design.md
 related_code:
   - action.yml
   - src/main.js
   - src/post.js
   - src/report.js
   - src/sensor.js
+  - src/docker.js
   - src/identity.js
 ---
 
@@ -19,89 +20,88 @@ related_code:
 
 A user adds this action as the first step of a job on a GitHub-hosted Linux runner. It starts
 the ARMO host agent on the runner VM and tells ARMO that the step ran. It never fails the job.
+It follows the action design (`action-design.md` in the epic folder of the docs hub) and the
+wire format of the sensor-backend contract, section 16.
 
 ## What each step does
 
 | Step | File | What it does |
 |---|---|---|
-| Main | `src/main.js` (`runMain`) | Reads the job identity, decides start or skip, sends the "start attempted" message (`launch` entry), starts the sensor image through the Docker socket, waits until the sensor is ready |
-| Post | `src/post.js` (`runPost`) | Reads the sensor container state. When the sensor runs: waits `end-grace-seconds` (default 2), then stops it with `docker stop --time <flush-timeout-seconds>` (default 5) so it sends its last events (`stopContainer`). Then sends the "job end report" (`report` entry) and writes a warning to the job summary when the sensor did not run for the whole job |
+| Main | `src/main.js` (`runMain`) | Checks the runner, the credential and `api-url`. Sends "start attempted" (`launch` entry). Loads or pulls the image, creates the container, copies the key file into it, starts it, and waits until the agent is ready. One deadline covers all of it (`start-timeout`, default 45 s). Writes outputs `status` and `reason`, and a summary line |
+| Post | `src/post.js` (`runPost`) | Reads the agent's state. When the agent runs: sends the job-end signal (`SIGUSR1`) and waits up to 5 s for its last flush (`jobEnd`). Deletes the container and the key volume (`cleanup`). Sends the "job end report" (`report` entry). Warns in the job summary when the sensor did not run for the whole job |
 
-The post step runs with the default `post-if`, so it also runs when the job fails. The action is
-the first step, so its post step runs last, after the post steps of the other actions.
+The post step runs with the default post condition, so it also runs when the job fails. The
+action is the first step, so its post step runs last. A watchdog ends the main step at its
+deadline plus 5 s and the post step at 20 s, with exit code 0.
 
-Why the stop: the agent spike found that an event in the last second of a job was lost in 2 of
-4 jobs. `docker stop` sends SIGTERM, which starts the agent's bounded last flush (contract
-section 16.5), and kills the agent when the time limit ends. A failed stop gives a warning; the
-report is still sent.
+## Docker Engine API, no CLI
+
+`src/docker.js` talks to the Docker Engine API on the unix socket. A `container:` job image often
+has no `docker` CLI, and host paths in the container body are resolved on the host, so the same
+code works on a plain job and in a `container:` job. The key file goes in with the archive API
+(`tarOneFile`), and the status file comes out with it (`untarFirstFile`).
+
+`createBody` in `src/sensor.js` holds the container settings: privileged, host PID, host network,
+read-only root, an init process (so the agent gets the job-end signal), no restart policy (a
+restart would hide a crash), the documented host mounts, `/run/armo` from the host for the status
+file, and the volume `armo-sensor-key` for the key file.
+
+## The interface to the agent
+
+The agent gets only these variables. Nothing is inherited from the job, so `INPUT_*` values and
+the runner token never reach it.
+
+| Variable | Value |
+|---|---|
+| `ARMO_RUNNER_MODE` | `github-hosted` |
+| `ARMO_UNIT_ID` | The `unit.id` of the contract (`makeUnitId` in `src/identity.js`) |
+| `ARMO_CI` | The `ci` block as JSON (`readCiIdentity`) |
+| `ARMO_DELIVERY_MODE`, `ARMO_SENSOR_REF` | `image`, and the image digest or ID |
+| `ARMO_ACTION_STARTED_AT` | Start of the main step, RFC 3339 |
+| `ARMO_KEY_FILE` | `/run/armo-key/access-key`, root-only (mode 0400) |
+| `ARMO_STARTUP_GRACE` | `2s` |
+| `NODE_NAME`, `CUSTOMERGUID`, `API_URL` | Read by the host agent today |
+
+Readiness: the agent's status file `/run/armo/runner-sensor/status.json` (`state` `ready` or
+`error`). An agent without runner mode writes no status file; then the action waits for its log
+line `started open tracing`. The test-only input `key-in-env` also passes the key as `X_API_KEY`,
+for agent test builds that cannot read the key file.
 
 ## Messages
 
-Both messages go to `POST /cloud/v1/monitoredUnits` on the report receiver. The action finds the
-receiver URL from service discovery of `api-url` (`discoverReceiver` in `src/report.js`): the
-`event-receiver-http` value. The key goes in the `X-API-KEY` header and the account ID in the
-`customerGUID` query parameter, as the agent's own sender does. The envelope has
-`sender: action`, `intervalSeconds: 0` and no `clusterName`.
-
-| Entry | `reason` | When |
-|---|---|---|
-| `launch` | `starting`, `skipped-unsupported`, `skipped-disabled` | Main step, before the sensor starts |
-| `report` | `job-end`, with `sensor.state` `running`, `exited`, `never-started` or `not-launched` | Post step |
-
-`unit.kind` is `host-job`. `unit.id` is `github:<repositoryId>:<runId>:<attempt>:<runnerName>:<16 random hex>`
-(`makeUnitId` in `src/identity.js`). The `launch` entry has the full `ci` block; the `report`
-entry has the key fields only (`keyOnly`).
-
-Delivery (`send` in `src/report.js`): one try and one retry inside 10 seconds. HTTP 401, 402 and
-403 stop all sending for the job. The API and the receiver must be `https`, because the key is in
-a header. Logs show only error codes, never a raw fetch message (`errorCode`).
-
-Fail open: `src/main.js` and `src/post.js` install `uncaughtException` and `unhandledRejection`
-handlers before any `require`, and always end with exit code 0.
+Both messages go to `POST /cloud/v1/monitoredUnits` on the report receiver, found by service
+discovery of `api-url`. `api-url` must be an ARMO API host (`apiHostAllowed`: `api.armosec.io`
+and its `api-<name>` variants) and the receiver must be an ARMO host, both over https, with no
+redirect. One try and one retry inside 10 seconds. HTTP 401, 402 and 403 stop the action: the
+sensor does not start and nothing more is sent. Logs show only error codes (`errorCode`).
 
 ## Start or skip
 
 | Case | Result |
 |---|---|
 | Not Linux, or `RUNNER_ENVIRONMENT` is not `github-hosted` | `skipped-unsupported`, a notice |
-| The job runs in a container and has no Docker socket (the `ubuntu-slim` shape) | `skipped-unsupported`, a notice |
+| In a container with no Docker socket (the `ubuntu-slim` shape) | `skipped-unsupported`, a notice that says to move the job |
 | `enabled: false` | `skipped-disabled` |
-| No `account-id` or `access-key` (a pull request from a fork) | Nothing is sent and nothing starts. The post step writes a notice to the job summary |
-| No Docker daemon | `launch` with `starting`, then `never-started` with reason `docker-missing` |
-| ARMO rejects the credential (401, 402, 403) on the `launch` | The sensor does not start. `never-started` with reason `no-credential`. Nothing more is sent |
-| No answer from ARMO (network) | The sensor still starts. Nothing is reported |
-
-## How the sensor starts
-
-`startContainer` in `src/sensor.js` runs the host agent image with the documented flags of the
-host agent container image (privileged, host PID, host network, read-only root), container name
-`armo-sensor`, with no restart policy: one agent run serves one job, and a restarting container
-would hide a crash. The action uses one sensor per job; a second use of the action in the same
-job fails to start (name in use) and fails open. The image comes from `sensor-image` (pinned by digest) or from
-`sensor-image-archive` (a `docker save` archive, for test builds).
-
-Values pass to the container by name (`-e NAME`), so no value is on the command line. The
-container gets the agent's variables (`NODE_NAME`, `CUSTOMERGUID`, `X_API_KEY`, `API_URL`), the
-GitHub job variables, and these runner mode inputs: `ARMO_RUNNER_MODE`, `ARMO_UNIT_ID`,
-`ARMO_DELIVERY_MODE`, `ARMO_SENSOR_REF`, `ARMO_ACTION_VERSION`, `ARMO_CHECK_RUN_ID`. An agent
-without runner mode ignores them.
-
-Readiness: the action waits for the agent log line `started open tracing`
-(`DEFAULT_READY_PATTERN`), up to `start-timeout-seconds`. After the limit the job continues and
-the sensor keeps starting.
+| No `account-id` or `access-key` (a pull request from a fork) | Nothing is sent and nothing starts. Notice, `reason` `no-credential` |
+| `api-url` not allowed | Nothing is sent and nothing starts. Warning |
+| Docker does not answer | `never-started`, `docker-missing` |
+| `delivery: binary` | `never-started`, `binary-download-failed`: the binary package of the sensor artifact is not published yet |
 
 ## Known limits
 
-- The access key is in the container's environment, so a later step with the Docker socket can
-  read it with `docker inspect`. The contract asks for a root-only file instead. That needs the
-  agent's runner mode to read the key from a file.
-- The sudo binary fallback for a runner with no Docker is not built. Such a runner reports
-  `docker-missing`.
-- Readiness uses a log line. It changes to the agent's status file when runner mode writes one.
+- The sudo binary fallback waits for a binary package of the sensor artifact.
+- The agent's key file, status file and job-end signal need runner mode in the agent. Until then
+  the test workflow uses `key-in-env`, readiness comes from the log line, and `SIGUSR1` stops the
+  agent without a flush.
+- A second use of the action in one job fails to start (the container name is in use) and fails
+  open.
 
 ## Tests
 
-`test/` (run with `node --test`): identity and unit ID, message shapes, delivery and the
-stop on a rejected credential, Docker arguments, and the main and post steps for: the normal
-path, no Docker, no network, bad credential, no credential, unsupported runner, `ubuntu-slim`
-shape, disabled, a sensor that exits, and a failed image pull.
+`test/` (run with `node --test 'test/**/*.test.js'`) uses a fake Engine API (`fakeEngine` in
+`test/helpers.js`). It covers the tar format, the container body, the key file, readiness from the
+status file and from the log line, the job-end signal, cleanup, the allow-list, and the main and
+post steps for: the normal path, no Docker, no socket, binary delivery, no network, bad
+credential, no credential, unsupported runner, the `ubuntu-slim` shape, a `container:` job,
+disabled, a sensor that exits, a missed deadline, and an agent that does not exit after the
+job-end signal.

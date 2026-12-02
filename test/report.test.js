@@ -8,8 +8,22 @@ const base = { receiverUrl: 'https://report.example.com', customerGuid: 'acct', 
 
 test('discoverReceiver reads event-receiver-http', async () => {
   const f = fakeFetch();
-  assert.equal(await report.discoverReceiver('api.example.com', f, 1000), 'https://report.example.com');
-  assert.equal(f.calls[0].url, 'https://api.example.com/api/v1/servicediscovery');
+  assert.equal(await report.discoverReceiver('api-test.armosec.io', f, 1000), 'https://report-test.armosec.io');
+  assert.equal(f.calls[0].url, 'https://api-test.armosec.io/api/v1/servicediscovery');
+});
+
+test('discoverReceiver refuses a receiver outside the ARMO domain', async () => {
+  const other = async () => ({ ok: true, status: 200, json: async () => ({ response: { 'event-receiver-http': 'https://report.example.com' } }) });
+  await assert.rejects(report.discoverReceiver('api-test.armosec.io', other, 1000), /not an ARMO host/);
+});
+
+test('apiHostAllowed: ARMO API hosts over https only', () => {
+  for (const ok of ['api.armosec.io', 'api-us.armosec.io', 'api-dev.armosec.io', 'https://api.armosec.io/', 'API.ARMOSEC.IO']) {
+    assert.equal(report.apiHostAllowed(ok), true, ok);
+  }
+  for (const bad of ['api.example.com', 'http://api.armosec.io', 'api.armosec.io.example.com', 'evilapi.armosec.io', '', 'cloud-report.armosec.io']) {
+    assert.equal(report.apiHostAllowed(bad), false, bad);
+  }
 });
 
 test('discoverReceiver refuses plain http', async () => {

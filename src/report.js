@@ -57,6 +57,25 @@ function reportEntry({ unitId, reportedAt, action, sensor, ci }) {
 
 class ReportError extends Error {}
 
+// Design D9: the key goes only to an ARMO host over https. API hosts are
+// api.armosec.io and its regional or environment variants (api-us, api-dev, ...).
+const API_HOST = /^api(-[a-z0-9]+)*\.armosec\.io$/;
+const ARMO_DOMAIN = /(^|\.)armosec\.io$/;
+
+function hostOf(url) {
+  try {
+    return new URL(/^[a-z]+:\/\//i.test(url) ? url : `https://${url}`).hostname.toLowerCase();
+  } catch (err) {
+    return '';
+  }
+}
+
+function apiHostAllowed(apiUrl) {
+  const s = String(apiUrl || '');
+  if (/^[a-z]+:\/\//i.test(s) && !/^https:\/\//i.test(s)) return false;
+  return API_HOST.test(hostOf(s));
+}
+
 // A short, safe description of an error. Raw fetch messages can hold the URL
 // with the account ID, so only codes are logged.
 function errorCode(err) {
@@ -91,6 +110,7 @@ async function discoverReceiver(apiUrl, fetchImpl, timeoutMs) {
   const url = body && body.response && body.response['event-receiver-http'];
   if (!url) throw new ReportError('service discovery has no event-receiver-http');
   if (!/^https:\/\//i.test(url)) throw new ReportError('the report receiver is not https');
+  if (!ARMO_DOMAIN.test(hostOf(url))) throw new ReportError('the report receiver is not an ARMO host');
   return url.replace(/\/+$/, '');
 }
 
@@ -126,4 +146,4 @@ async function send({ receiverUrl, customerGuid, accessKey, message, fetchImpl, 
   return last;
 }
 
-module.exports = { envelope, launchEntry, reportEntry, discoverReceiver, send, errorCode, ENDPOINT, TOTAL_TIME_LIMIT_MS };
+module.exports = { envelope, launchEntry, reportEntry, discoverReceiver, send, errorCode, apiHostAllowed, ENDPOINT, TOTAL_TIME_LIMIT_MS };

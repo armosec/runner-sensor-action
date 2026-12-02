@@ -95,7 +95,7 @@ the sensor keeps starting.
 
 ## Tests
 
-`test/` (run with `node --test test/`): identity and unit ID, message shapes, delivery and the
+`test/` (run with `node --test`): identity and unit ID, message shapes, delivery and the
 stop on a rejected credential, Docker arguments, and the main and post steps for: the normal
 path, no Docker, no network, bad credential, no credential, unsupported runner, `ubuntu-slim`
 shape, disabled, a sensor that exits, and a failed image pull.

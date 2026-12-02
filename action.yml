@@ -21,7 +21,7 @@ inputs:
     required: false
     default: ''
   check-run-id:
-    description: "The job's check run ID. Pass ${{ job.check_run_id }}. It makes the join to the job exact."
+    description: "The job's check run ID: pass the job.check_run_id expression. It makes the join to the job exact. See the README."
     required: false
     default: ''
   enabled:

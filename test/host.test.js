@@ -15,23 +15,36 @@ test('envFile: systemd format, quotes escaped, bad names dropped', () => {
 });
 
 test('startScript: unit with restart on failure, not after SIGUSR1; key moved to a root-only file', () => {
-  const s = host.startScript('/home/runner/work/_temp/armo-sensor');
+  const sha = 'a'.repeat(64);
+  const s = host.startScript('/home/runner/work/_temp/armo-sensor', sha);
   assert.match(s, /D='\/home\/runner\/work\/_temp\/armo-sensor'/);
+  assert.match(s, new RegExp(`BINSHA='${sha}'`));
   // No --collect on the agent unit: a failed unit keeps its exit status and restart count.
   assert.match(s, /systemd-run --quiet --no-block --unit=armo-sensor -p Restart=on-failure -p RestartSec=1 -p RestartPreventExitStatus=SIGUSR1 -p TimeoutStopSec=3/);
   // The package files are moved into a root-only staging folder, checked
   // there (regular file, not a link), and only then get owner and mode.
   assert.match(s, /S=\$\(mktemp -d \/usr\/sbin\/\.armo-stage\.XXXXXX\)/);
-  const moveAt = s.indexOf('mv -fT "$D/pkg/$f" "$S/$f"');
+  // The working folder is pinned to the real $D first; a moved folder is exit 4.
+  const pinAt = s.indexOf('cd -P -- "$D" 2>/dev/null && [ "$(pwd -P)" = "$D" ] || {');
+  const moveAt = s.indexOf('mv -fT "$f" "$S/$f"');
   const checkAt = s.indexOf('if [ -L "$S/$f" ] || [ ! -f "$S/$f" ]');
-  const chownAt = s.indexOf('chown 0:0 "$S/host-agent"');
-  assert.ok(moveAt > 0 && moveAt < checkAt && checkAt < chownAt);
-  assert.ok(!/chown [^\n]*"\$D\//.test(s) && !/chmod [^\n]*"\$D\//.test(s));
+  const shaAt = s.indexOf('sha256sum -c --status');
+  const chownAt = s.indexOf('chown 0:0 "$S"/*');
+  assert.ok(pinAt > 0 && pinAt < moveAt && moveAt < checkAt && checkAt < shaAt && shaAt < chownAt, s);
+  assert.match(s, /exit 4; \}/);
+  // The package folder is pinned the same way.
+  assert.match(s, /cd -P -- pkg && \[ "\$\(pwd -P\)" = "\$D\/pkg" \]/);
+  // All six job-side files go through the staging folder.
+  assert.match(s, /for f in host-agent config.json ig-config.yaml key agent.env mirror.sh; do/);
+  // No root action names a path under $D: only pinned relative names.
+  assert.ok(!/(chown|chmod|mv|rm|install|cp)[^\n]*"\$D\//.test(s), s);
   assert.match(s, /mv -fT "\$S\/host-agent" \/usr\/sbin\/host-agent/);
+  assert.match(s, /mv -fT "\$S\/key" \/run\/armo-key\/access-key/);
   assert.match(s, /install -d -m 0700 \/run\/armo\/runner-sensor/);
   assert.ok(s.indexOf('systemctl stop') < s.indexOf('rm -f /run/armo/runner-sensor/status.json'));
-  assert.match(s, /install -m 0400 -o 0 -g 0 "\$D\/key" \/run\/armo-key\/access-key/);
-  assert.match(s, /rm -f "\$D\/key" "\$D\/agent.env"/);
+  // The staging folder is cleaned on any exit, without rm -rf.
+  assert.match(s, /trap 'rm -f "\$S"\/\* 2>\/dev\/null; rmdir "\$S" 2>\/dev\/null' EXIT/);
+  assert.ok(!s.includes('rm -rf "$S"'));
   assert.match(s, /--unit=armo-sensor-mirror/);
   assert.ok(!s.includes('test-key'));
 });
@@ -44,9 +57,9 @@ test('endScript: SIGUSR1 to the main process, a 5 s wait, stop, key folder delet
   // The key goes before the (possibly slow) stop; work-folder copies go too.
   assert.ok(s.indexOf('rm -rf /run/armo-key') < s.indexOf('systemctl stop'));
   assert.match(s, /systemctl stop --no-block/);
-  assert.match(s, /rm -f "\$D\/key" "\$D\/agent.env"/);
+  // Work-folder copies go by relative name, only in the pinned real folder.
+  assert.match(s, /if cd -P -- "\$D" 2>\/dev\/null && \[ "\$\(pwd -P\)" = "\$D" \]; then rm -f key agent.env; fi/);
 });
-
 test('root writes into the work folder go through put (no write through a planted link)', () => {
   const scripts = [host.startScript('/w'), host.mirrorScript(), host.endScript('/w', 5)];
   for (const s of scripts) {

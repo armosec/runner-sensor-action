@@ -31,6 +31,8 @@ for (const format of ['zst', 'gz']) {
     assert.equal(r.ok, true, r.detail);
     for (const [name, content] of Object.entries(PKG_FILES)) assert.equal(fs.readFileSync(path.join(dir, name), 'utf8'), content);
     assert.equal(fs.statSync(path.join(dir, 'host-agent')).mode & 0o111, 0o111);
+    // The binary's own sha256, as written, for the root-side check.
+    assert.equal(r.binSha, require('node:crypto').createHash('sha256').update(PKG_FILES['host-agent']).digest('hex'));
   });
 }
 

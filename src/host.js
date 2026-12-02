@@ -46,24 +46,37 @@ function envFile(env) {
 // the file there, then rename it over ../NAME (-T: never into a folder). The
 // rename replaces a planted link; it never writes through it. Never fails
 // the calling script.
+// The temp folder is checked after it is entered (real path, owned by root),
+// so a job that renames it and plants a link of the same name is refused.
 const PUT = [
   'put() (',
-  '  cd -P -- "$D" 2>/dev/null && [ "$(pwd -P)" = "$D" ] || { cat >/dev/null; exit 0; }',
+  '  cd -P -- "$D" 2>/dev/null && [ "$(pwd -P)" = "$D" ] || { cat >/dev/null; echo "armo: the work folder moved; $1 not written" >&2; exit 0; }',
   '  t=$(mktemp -d .armo.XXXXXX 2>/dev/null) || { cat >/dev/null; exit 0; }',
-  '  cd -- "$t" || { cat >/dev/null; exit 0; }',
+  '  cd -P -- "$t" 2>/dev/null && [ "$(pwd -P)" = "$D/$t" ] && [ -O . ] || { cat >/dev/null; exit 0; }',
   '  umask 022',
-  '  cat > f && mv -fT f "../$1"',
+  '  cat > f && mv -fT f "../$1"; rm -f f',
   '  cd .. && rmdir -- "$t" 2>/dev/null',
   '  exit 0',
   ')',
 ].join('\n');
 
-// The start script. `hd` is the work folder as the host sees it.
-function startScript(hd) {
+// Pins the shell's working folder to the real $D (checked after entering it),
+// so every later relative name resolves inside it even if the job swaps the
+// path $D for a link afterwards.
+const PIN = 'cd -P -- "$D" 2>/dev/null && [ "$(pwd -P)" = "$D" ]';
+
+// The start script. `hd` is the work folder as the host sees it; `binSha` is
+// the sha256 of the agent binary as the action unpacked it (checked again
+// after root moved it out of reach of the job).
+// Exit 3: a package file is not what the action unpacked. Exit 4: the work
+// folder moved.
+function startScript(hd, binSha) {
   return [
     'set -e',
     `D=${shq(hd)}`,
+    `BINSHA=${shq(binSha || '')}`,
     PUT,
+    `${PIN} || { echo "the work folder moved" >&2; exit 4; }`,
     // Milliseconds since the epoch, for the start-up measurement. Never fails:
     // a date without %3N gives 0, and the parts are computed in Node.
     `ms() { v=$(date +%s%3N 2>/dev/null) || v=0; case "$v" in *[!0-9]*|'') v=0 ;; esac; echo "$v"; }`,
@@ -75,33 +88,38 @@ function startScript(hd) {
     `  systemctl reset-failed ${UNIT} ${MIRROR_UNIT} 2>/dev/null || true`,
     'fi',
     't1=$(ms)',
-    // The package files are in a folder the job can change. Move them (no
-    // copy: the binary is large) into a new root-only staging folder first;
-    // only there, where the job cannot swap them any more, check that each is
-    // a regular file and not a link, and only then change owner and mode.
+    // All six input files are in folders the job can change. Move them (no
+    // copy: the binary is large) into a new root-only staging folder first.
+    // Only there, where the job cannot swap them any more, check that each is
+    // a regular file (not a link), that the binary is the one the action
+    // unpacked, and only then change owner and mode. Relative names: the
+    // working folder is pinned to the real $D (and pkg is pinned the same way).
     `S=$(mktemp -d ${RUN_STAGE}.XXXXXX)`,
-    'for f in host-agent config.json ig-config.yaml; do',
-    '  mv -fT "$D/pkg/$f" "$S/$f"',
-    '  if [ -L "$S/$f" ] || [ ! -f "$S/$f" ]; then rm -rf "$S"; echo "package file $f is not a regular file" >&2; exit 3; fi',
+    `trap 'rm -f "$S"/* 2>/dev/null; rmdir "$S" 2>/dev/null' EXIT`,
+    '( cd -P -- pkg && [ "$(pwd -P)" = "$D/pkg" ] && for f in host-agent config.json ig-config.yaml; do mv -fT "$f" "$S/$f"; done ) || { echo "the package folder moved" >&2; exit 4; }',
+    'for f in key agent.env mirror.sh; do mv -fT "$f" "$S/$f"; done',
+    'for f in host-agent config.json ig-config.yaml key agent.env mirror.sh; do',
+    '  if [ -L "$S/$f" ] || [ ! -f "$S/$f" ]; then echo "$f is not a regular file" >&2; exit 3; fi',
     'done',
-    'chown 0:0 "$S/host-agent" "$S/config.json" "$S/ig-config.yaml"',
-    'chmod 0755 "$S/host-agent"',
+    'if [ -n "$BINSHA" ] && ! echo "$BINSHA  $S/host-agent" | sha256sum -c --status; then echo "host-agent changed after the checksum check" >&2; exit 3; fi',
+    'chown 0:0 "$S"/*',
+    'chmod 0755 "$S/host-agent" "$S/mirror.sh"',
     'chmod 0644 "$S/config.json" "$S/ig-config.yaml"',
+    'chmod 0400 "$S/key" "$S/agent.env"',
     'mkdir -p /etc/host-agent /root/.ig',
     'mv -fT "$S/host-agent" /usr/sbin/host-agent',
     'mv -fT "$S/config.json" /etc/host-agent/config.json',
     'mv -fT "$S/ig-config.yaml" /root/.ig/config.yaml',
-    'rmdir "$S"',
     't2=$(ms)',
     // Root-only: the agent log may hold secrets of the job.
     `install -d -m 0700 ${RUN_DIR}`,
     'install -d -m 0755 /var/lib/host-agent/profiles',
     `install -d -m 0700 ${KEY_DIR}`,
-    `install -m 0400 -o 0 -g 0 "$D/key" ${KEY_FILE}`,
-    `install -m 0400 -o 0 -g 0 "$D/agent.env" ${ENV_FILE}`,
-    'rm -f "$D/key" "$D/agent.env"',
-    `install -m 0755 -o 0 -g 0 "$D/mirror.sh" ${RUN_DIR}/mirror.sh`,
-    `rm -f ${RUN_DIR}/status.json ${LOG_FILE} "$D/unit.state" "$D/status.json" "$D/log-ready" "$D/end.result"`,
+    `mv -fT "$S/key" ${KEY_FILE}`,
+    `mv -fT "$S/agent.env" ${ENV_FILE}`,
+    `mv -fT "$S/mirror.sh" ${RUN_DIR}/mirror.sh`,
+    'rmdir "$S"',
+    `rm -f ${RUN_DIR}/status.json ${LOG_FILE} unit.state status.json log-ready end.result`,
     't3=$(ms)',
     // Restart after a crash, not after the job-end signal (SIGUSR1). No
     // --collect: a failed unit stays loaded, so its exit status and restart
@@ -159,7 +177,8 @@ function endScript(hd, waitSec) {
   return [
     `D=${shq(hd)}`,
     PUT,
-    'rm -f "$D/key" "$D/agent.env"',
+    // Relative names in the pinned work folder; a moved folder only skips this.
+    `if ${PIN}; then rm -f key agent.env; fi`,
     `systemctl kill --kill-whom=main -s SIGUSR1 ${UNIT} 2>/dev/null || true`,
     'i=0',
     `while systemctl is-active -q ${UNIT} && [ "$i" -lt ${tenths} ]; do sleep 0.1; i=$((i+1)); done`,
@@ -214,7 +233,7 @@ function sudoRunner(exec) {
     async runScript(scriptPath, timeoutMs) {
       const r = run('sudo', ['-n', '/bin/sh', scriptPath], { timeoutMs });
       if (r.status === 0) return { ok: true };
-      return { ok: false, detail: r.timedOut ? 'timed out' : lastLine(r.stderr) || `exit ${r.status}` };
+      return { ok: false, code: r.status, detail: r.timedOut ? 'timed out' : lastLine(r.stderr) || `exit ${r.status}` };
     },
   };
 }
@@ -337,7 +356,7 @@ async function runCreated(api, end, now, createTimes) {
     if (code === 0) return done({ ok: true });
     const logs = await api.request('GET', `/containers/${LAUNCHER}/logs?stdout=1&stderr=1&tail=5`, { timeoutMs: left() }).catch(() => undefined);
     const text = logs && logs.status === 200 ? logs.body.toString('utf8').replace(/[^\x20-\x7e\n]/g, '') : '';
-    return done({ ok: false, ran: code !== 126 && code !== 127, detail: `exit ${code}${text ? `: ${lastLine(text)}` : ''}` });
+    return done({ ok: false, ran: code !== 126 && code !== 127, code, detail: `exit ${code}${text ? `: ${lastLine(text)}` : ''}` });
   } catch (err) {
     return done({ ok: false, ran: true, detail: (err && err.code) || 'launcher error' });
   } finally {
@@ -404,7 +423,7 @@ function launcherRunner(api, { image, hostDir, workDir, arch, now }) {
       const attempts = [first, second];
       return second.ok
         ? Object.assign({}, second, { attempts })
-        : { ok: false, attempts, detail: `${first.detail}; with the image's nsenter: ${second.detail}` };
+        : { ok: false, attempts, code: second.code, detail: `${first.detail}; with the image's nsenter: ${second.detail}` };
     },
   };
 }
@@ -427,7 +446,7 @@ function readUnitState(dir, fsx) {
     // Only a plausible time: the process started before the sample.
     if (restarts > 0 && startUs > 0 && upUs >= startUs && nowMs > 0) {
       const t = nowMs - Math.round((upUs - startUs) / 1000);
-      if (t <= nowMs) lastRestartAt = new Date(t).toISOString();
+      lastRestartAt = new Date(t).toISOString();
     }
     if (!out.ActiveState) return undefined; // no reading, not "stopped"
     return {

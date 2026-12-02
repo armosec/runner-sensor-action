@@ -271,7 +271,7 @@ async function runMain(deps) {
     agentEnv.X_API_KEY = accessKey;
   }
   host.writeWorkFiles(workDir, { env: agentEnv, accessKey });
-  const startPath = host.writeScript(workDir, 'start.sh', host.startScript(hostDir));
+  const startPath = path.join(workDir, 'start.sh');
 
   // 7. Wait for the "start attempted" answer: a rejected credential stops here.
   const launched = await launching;
@@ -292,12 +292,21 @@ async function runMain(deps) {
   if (!pkg.sha256) gh.warning('The sensor package has no pinned checksum (test package).');
   gh.saveState('sensor-ref', agentEnv.ARMO_SENSOR_REF || `sha256:${got.sha256}`, env);
   mark('package');
+  // The script holds the binary's own sha256, so root installs only the
+  // bytes this step unpacked, even if the work folder changed since.
+  host.writeScript(workDir, 'start.sh', host.startScript(hostDir, got.binSha));
   const started = await runner.runScript(startPath, left());
   mark('unit');
   for (const a of started.attempts || []) gh.info(`ARMO: launcher ${host.describeAttempt(a)}.`);
   fs.rmSync(path.join(workDir, 'key'), { force: true });
   fs.rmSync(path.join(workDir, 'agent.env'), { force: true });
-  if (!started.ok) return fail(runner.kind === 'launcher' ? 'docker-missing' : 'unknown', `the host start failed: ${started.detail}`);
+  if (!started.ok) {
+    // start.sh: exit 3 = a package file failed its check; 4 = the work folder moved.
+    let reason = runner.kind === 'launcher' ? 'docker-missing' : 'unknown';
+    if (started.code === 3) reason = 'binary-download-failed';
+    else if (started.code === 4) reason = 'unknown';
+    return fail(reason, `the host start failed: ${started.detail}`);
+  }
   gh.saveState('unit-started', 'true', env);
   gh.info(`ARMO: sensor unit started (${runner.kind}); package ready after ${(got.ms / 1000).toFixed(1)} s.`);
 

@@ -63,8 +63,15 @@ moves the binary into place (no copy), starts the units with `systemd-run --no-b
 ready 1.8 to 2.2 s on plain jobs and 2.8 to 3.7 s on `container:` jobs.
 
 Root writes into the work folder (the mirror files, `end.result`, `start.times`) go through the
-shell function `put`: a new random file in the folder, then a rename over the name. So a link
-that job code plants in the folder is replaced, never written through. In a `container:` job the
+shell function `put`: a new root-owned folder inside the work folder, the file written there,
+then a rename over the name. So a link that job code plants in the folder is replaced, never
+written through. The start and end scripts first enter the real work folder (`cd -P`, then
+`pwd -P` must equal it) and use relative names only. The start script moves the six job-side
+files (the package files, the key, the env file and the mirror script) into a root-only staging
+folder under `/usr/sbin`, checks there that each is a regular file and that the binary's sha256
+equals the one the action computed while it unpacked it, and only then changes owner and mode
+and moves them into place. A failed check exits 3 (reason `binary-download-failed`); a moved
+work folder exits 4. In a `container:` job the
 launcher runs the host script through a small wrapper that never passes on exit codes 126 or 127,
 so those two codes always mean "the launcher could not run", and the fallback never runs a
 script twice.

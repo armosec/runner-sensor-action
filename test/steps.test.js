@@ -46,6 +46,9 @@ test('plain job: launch, package, sudo start, ready; post: job end, report runni
   assert.ok(fs.existsSync(path.join(workDir(env), 'pkg', 'host-agent')));
   const start = fs.readFileSync(path.join(workDir(env), 'start.sh'), 'utf8');
   assert.ok(!start.includes('test-key-0001'));
+  // The start script carries the sha256 of the binary as it was unpacked.
+  const binSha = require('node:crypto').createHash('sha256').update(fs.readFileSync(path.join(workDir(env), 'pkg', 'host-agent'))).digest('hex');
+  assert.match(start, new RegExp(`BINSHA='${binSha}'`));
   assert.equal(readKv(env.GITHUB_OUTPUT).status, 'protected');
   assert.match(fs.readFileSync(env.GITHUB_STEP_SUMMARY, 'utf8'), /Monitored from /);
 
@@ -182,6 +185,17 @@ test('plain job without sudo: not monitored, the reason names sudo', async () =>
   const r = await runMain(deps(env, fakeFetch([200]), { exec: fakeExec({ sudo: false }) }));
   assert.equal(r.reason, 'unknown');
   assert.match(fs.readFileSync(env.GITHUB_STEP_SUMMARY, 'utf8'), /Not monitored/);
+});
+
+test('the host start script exits 3 (a package file failed its check) or 4 (the work folder moved): the reason says so', async () => {
+  for (const [code, reason] of [[3, 'binary-download-failed'], [4, 'unknown']]) {
+    const env = pkgEnv();
+    const exec = fakeExec({ onScript: (p) => (p.endsWith('start.sh') ? code : true) });
+    const r = await runMain(deps(env, fakeFetch([200]), { exec }));
+    assert.equal(r.started, false);
+    assert.equal(r.reason, reason);
+    assert.ok(!fs.existsSync(path.join(workDir(env), 'key')));
+  }
 });
 
 test('the host start fails: not monitored, key files removed; post still runs the job end on the host', async () => {

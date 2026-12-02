@@ -122,6 +122,7 @@ function fakeExec(opts) {
     if (args[1] === '/bin/sh' && o.onScript) {
       const r = o.onScript(args[2], fs.readFileSync(args[2], 'utf8'));
       if (r === false) return { status: 1, stdout: '', stderr: 'systemd-run: failed' };
+      if (typeof r === 'number') return { status: r, stdout: '', stderr: `exit ${r}` };
     }
     return { status: 0, stdout: '', stderr: '' };
   };

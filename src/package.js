@@ -68,13 +68,17 @@ function tarExtractor(dir, maxTotal) {
   let gnuLong = null; // { left, chunks }
   let ended = false;
   const files = [];
+  const fileSha = {};
   const next = () => {
     for (;;) {
       if (ended) return;
       if (file) {
         if (buf.length === 0) return;
         const n = Math.min(file.left, buf.length);
-        if (n > 0) fs.writeSync(file.fd, buf, 0, n);
+        if (n > 0) {
+          fs.writeSync(file.fd, buf, 0, n);
+          if (file.hash) file.hash.update(buf.subarray(0, n));
+        }
         file.left -= n;
         buf = buf.subarray(n);
         if (file.left > 0) return;
@@ -86,6 +90,7 @@ function tarExtractor(dir, maxTotal) {
           buf = buf.subarray(file.pad);
         }
         fs.closeSync(file.fd);
+        if (file.hash) fileSha[file.name] = file.hash.digest('hex');
         file = null;
         continue;
       }
@@ -148,8 +153,11 @@ function tarExtractor(dir, maxTotal) {
       const target = path.join(dir, rel);
       fs.mkdirSync(path.dirname(target), { recursive: true });
       const mode = octal(h.subarray(100, 108)) & 0o755;
-      file = { fd: fs.openSync(target, 'w', mode || 0o644), left: size, pad };
+      // The agent binary's own sha256, as written, for the root-side check.
+      const hash = rel === 'host-agent' ? crypto.createHash('sha256') : undefined;
+      file = { fd: fs.openSync(target, 'w', mode || 0o644), left: size, pad, name: rel, hash };
       files.push(rel);
+      if (size === 0 && hash) fileSha[rel] = hash.digest('hex');
     }
   };
   const closeFile = () => {
@@ -186,6 +194,7 @@ function tarExtractor(dir, maxTotal) {
     },
   });
   w.files = files;
+  w.fileSha = fileSha;
   return w;
 }
 
@@ -233,7 +242,7 @@ async function fetchAndUnpack(pkg, dir, fetchImpl, timeoutMs, abort) {
     for (const f of REQUIRED) {
       if (!out.files.includes(f)) return fail(`the package has no ${f}`);
     }
-    return { ok: true, sha256: sum, ms: Date.now() - t0 };
+    return { ok: true, sha256: sum, binSha: out.fileSha['host-agent'], ms: Date.now() - t0 };
   } catch (err) {
     if (err && (err.name === 'TimeoutError' || err.name === 'AbortError')) return fail('timeout');
     return fail(String((err && err.message) || err).slice(0, 200));

@@ -78,8 +78,9 @@ warning and `sensor.restarts` in the report (an additive field).
 
 The env file holds only: `ARMO_RUNNER_MODE`, `ARMO_UNIT_ID`, `ARMO_CI` (the `ci` block as JSON),
 `ARMO_DELIVERY_MODE` (`binary`), `ARMO_SENSOR_REF`, `ARMO_ACTION_STARTED_AT`, `ARMO_KEY_FILE`,
-`ARMO_STARTUP_GRACE`, and what the host agent reads today: `NODE_NAME`, `CUSTOMERGUID`,
-`API_URL`, `CONFIG_DIR`, `QUEUE_DIR`, `PROCFSSCANINTERVAL` (2 s). The test-only input
+`ARMO_STARTUP_GRACE` (5 s, a safety limit: the agent is ready when its first process scan is
+done), and what the host agent reads today: `NODE_NAME`, `CUSTOMERGUID`, `API_URL`,
+`CONFIG_DIR`, `QUEUE_DIR`. The test-only input
 `key-in-env` also writes the key as `X_API_KEY`, for agent builds that cannot read the key file.
 
 ## Messages

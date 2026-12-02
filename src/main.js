@@ -232,15 +232,15 @@ async function runMain(deps) {
     ARMO_SENSOR_REF: pkg.sha256 ? `sha256:${pkg.sha256}` : undefined,
     ARMO_ACTION_STARTED_AT: stepStartedAt,
     ARMO_KEY_FILE: host.KEY_FILE,
-    ARMO_STARTUP_GRACE: '2s',
+    // A safety limit only: the agent reports ready when its first process
+    // scan is done (stream 2 build 0.0.618-startup1).
+    ARMO_STARTUP_GRACE: '5s',
     // Read by the host agent today.
     NODE_NAME: ctx.nodeName(),
     CUSTOMERGUID: customerGuid,
     API_URL: report.apiHostPort(apiUrl),
     CONFIG_DIR: '/etc/host-agent',
     QUEUE_DIR: '/var/lib/host-agent',
-    // Short start-up wait of today's agent (spike, plan 23.14).
-    PROCFSSCANINTERVAL: '2s',
   };
   if (keyInEnv) {
     // Test builds of the agent without runner mode read the key only from

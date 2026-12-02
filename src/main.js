@@ -209,15 +209,14 @@ async function runMain(deps) {
     }
     if (!self.ok) return fail('docker-missing', self.detail);
     runner = host.launcherRunner(api, { image: self.image, hostDir: self.hostDir, workDir, arch, now: d.now });
+    // The host path is not saved: the runner rewrites host paths in the state
+    // of a container: job. The post step asks Docker again.
     gh.saveState('delivery', 'launcher', env);
-    gh.saveState('job-image', self.image, env);
-    gh.saveState('host-dir', self.hostDir, env);
   } else {
     runner = host.sudoRunner(d.exec);
     const ok = runner.available(left());
     if (!ok.ok) return fail('unknown', ok.detail);
     gh.saveState('delivery', 'sudo', env);
-    gh.saveState('host-dir', workDir, env);
   }
   const hostDir = runner.kind === 'launcher' ? runner.hostDir : workDir;
 

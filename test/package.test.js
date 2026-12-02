@@ -14,6 +14,10 @@ const sha = (p) => crypto.createHash('sha256').update(fs.readFileSync(p)).digest
 test('packageFor: a test file, a pinned package, or nothing', () => {
   const s = 'a'.repeat(64);
   assert.deepEqual(pkg.packageFor('x64', {}, '/tmp/p.tar.zst'), { file: '/tmp/p.tar.zst', sha256: undefined, format: 'zst' });
+  const pin = { binary: { x64: { url: 'https://example.com/p.tar.zst', sha256: s } } };
+  assert.equal(pkg.packageFor('x64', pin, '/tmp/p.tar.zst').sha256, s);
+  assert.equal(pkg.packageFor('x64', pin, '/tmp/p.tar.gz').sha256, undefined);
+  assert.equal(pkg.packageFor('x64', pin, '/tmp/p.tar.zst', 'c'.repeat(64)).sha256, 'c'.repeat(64));
   assert.deepEqual(pkg.packageFor('x64', { binary: { x64: { url: 'https://example.com/p.tar.zst', sha256: s } } }), { url: 'https://example.com/p.tar.zst', sha256: s, format: 'zst' });
   assert.equal(pkg.packageFor('arm64', { binary: { x64: { url: 'https://example.com/p', sha256: s } } }), undefined);
   assert.equal(pkg.packageFor('x64', { binary: { x64: { url: 'https://example.com/p', sha256: 'short' } } }), undefined);

@@ -16,8 +16,13 @@ const REQUIRED = ['host-agent', 'config.json', 'ig-config.yaml'];
 // The pinned package for this CPU type, or a local test package.
 // Returns { file } | { url, sha256 } (+ format) | undefined.
 function packageFor(arch, versions, testFile, testSha256) {
-  if (testFile) return { file: testFile, sha256: testSha256 || undefined, format: formatOf(testFile) };
   const b = versions && versions.binary && versions.binary[arch];
+  if (testFile) {
+    // A local copy of the pinned package is checked against the pin, unless
+    // the test gives its own checksum.
+    const pinned = b && formatOf(b.url) === formatOf(testFile) ? b.sha256 : undefined;
+    return { file: testFile, sha256: testSha256 || pinned || undefined, format: formatOf(testFile) };
+  }
   if (b && b.url && /^[0-9a-f]{64}$/.test(b.sha256 || '')) return { url: b.url, sha256: b.sha256, format: b.format || formatOf(b.url) };
   return undefined;
 }

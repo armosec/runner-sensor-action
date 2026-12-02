@@ -114,9 +114,14 @@ test('container: job: the launcher starts the unit from the job image', async ()
   assert.match(start, /D='\/home\/runner\/work\/_temp\/armo-sensor'/);
   assert.equal(readKv(env.GITHUB_STATE).delivery, 'launcher');
 
-  const p = await runPost({ env: postEnv(env), fetchImpl: f, api });
+  // The post step asks Docker for the host path again (the runner rewrites
+  // host paths in a container: job's state), so the end script gets the host path.
+  assert.equal(readKv(env.GITHUB_STATE)['host-dir'], undefined);
+  const p = await runPost({ env: postEnv(env), fetchImpl: f, api, hostname: () => 'jobctr' });
   assert.equal(p.sent, true);
-  assert.ok(api.calls.filter((c) => c.path.startsWith('/containers/create')).some((c) => String(c.opts.json.Cmd.at(-1)).endsWith('end.sh')));
+  const endLaunch = api.calls.filter((c) => c.path.startsWith('/containers/create')).find((c) => String(c.opts.json.Cmd.at(-1)).endsWith('end.sh'));
+  assert.equal(endLaunch.opts.json.Cmd.at(-1), '/home/runner/work/_temp/armo-sensor/end.sh');
+  assert.match(fs.readFileSync(path.join(workDir(env), 'end.sh'), 'utf8'), /D='\/home\/runner\/work\/_temp\/armo-sensor'/);
 });
 
 test('container: job, the Docker socket does not answer: not monitored, docker-missing', async () => {

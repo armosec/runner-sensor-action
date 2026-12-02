@@ -67,7 +67,7 @@ function summaryFor(s) {
 
 async function runPost(deps) {
   const d = Object.assign(
-    { env: process.env, fetchImpl: globalThis.fetch, api: undefined, exec: undefined, fsx: undefined, dockerSocket: () => (fs.existsSync('/var/run/docker.sock') ? '/var/run/docker.sock' : ''), now: Date.now },
+    { env: process.env, fetchImpl: globalThis.fetch, api: undefined, exec: undefined, fsx: undefined, dockerSocket: () => (fs.existsSync('/var/run/docker.sock') ? '/var/run/docker.sock' : ''), hostname: os.hostname, now: Date.now },
     deps || {},
   );
   const env = d.env;
@@ -92,22 +92,36 @@ async function runPost(deps) {
     if (gh.getState('unit-started', env) === 'true') {
       const delivery = gh.getState('delivery', env);
       let runner;
+      let hostDir = workDir;
+      let why = 'the Docker socket is gone';
       if (delivery === 'launcher') {
+        // Ask Docker again: in a container: job the runner rewrites host
+        // paths in the saved state into container paths.
         const socket = d.dockerSocket();
         const api = d.api || (socket ? docker.connect(socket) : undefined);
         if (api) {
-          runner = host.launcherRunner(api, {
-            image: gh.getState('job-image', env),
-            hostDir: gh.getState('host-dir', env),
-            workDir,
-            arch: identity.normaliseArch(env.RUNNER_ARCH, process.arch),
-            now: d.now,
-          });
+          let self;
+          try {
+            self = await host.inspectSelf(api, d.hostname(), workDir, Math.min(5000, left()));
+          } catch (err) {
+            self = { ok: false, detail: (err && err.code) || 'the Docker socket does not answer' };
+          }
+          if (self.ok) {
+            hostDir = self.hostDir;
+            runner = host.launcherRunner(api, {
+              image: self.image,
+              hostDir,
+              workDir,
+              arch: identity.normaliseArch(env.RUNNER_ARCH, process.arch),
+              now: d.now,
+            });
+          } else {
+            why = self.detail;
+          }
         }
       } else {
         runner = host.sudoRunner(d.exec);
       }
-      const hostDir = gh.getState('host-dir', env) || workDir;
       if (runner) {
         const endPath = host.writeScript(workDir, 'end.sh', host.endScript(hostDir, FLUSH_WAIT_SEC));
         const ran = await runner.runScript(endPath, Math.min((FLUSH_WAIT_SEC + 5) * 1000, left()));
@@ -116,7 +130,7 @@ async function runPost(deps) {
         else if (end && end.exited) gh.info(`ARMO: sensor sent its last events and exited (${(end.waitedMs / 1000).toFixed(1)} s).`);
         else if (end) gh.warning('ARMO: the sensor did not exit within 5 s of the job-end signal. The last events can be lost.');
       } else {
-        gh.warning('ARMO: the Docker socket is gone; the job-end signal was not sent.');
+        gh.warning(`ARMO: the job-end signal was not sent (${why}).`);
       }
     }
   }

@@ -43,10 +43,12 @@ test('endScript: SIGUSR1 to the main process, a 5 s wait, stop, key folder delet
 test('root writes into the work folder go through put (no write through a planted link)', () => {
   const scripts = [host.startScript('/w'), host.mirrorScript(), host.endScript('/w', 5)];
   for (const s of scripts) {
-    assert.match(s, /mktemp "\$D\/\.armo\.XXXXXX"/);
-    assert.match(s, /mv -fT "\$t" "\$D\/\$1"/);
+    // put works inside a new root-only folder and only renames into $D.
+    assert.match(s, /cd -P -- "\$D" 2>\/dev\/null && \[ "\$\(pwd -P\)" = "\$D" \]/);
+    assert.match(s, /t=\$\(mktemp -d \.armo\.XXXXXX/);
+    assert.match(s, /cat > f && mv -fT f "\.\.\/\$1"/);
     // No redirect, copy or touch into $D outside put.
-    const outside = s.replace(/put\(\) \{[\s\S]*?\n\}/, '');
+    const outside = s.replace(/put\(\) \([\s\S]*?\n\)/, '');
     assert.ok(!/>\s*"\$D\//.test(outside), s);
     assert.ok(!/cp -f [^\n]*"\$D\//.test(outside), s);
   }
@@ -217,6 +219,14 @@ test('waitReady: failed is final even if active was never seen; inactive after r
   const c = tmp();
   write(c, 'deactivating', 1);
   assert.equal((await host.waitReady(c, { deadlineAt: Date.now() + 30, pollMs: 5 })).reason, 'start-timeout');
+});
+
+test('readUnitState: a reading without ActiveState is no reading; no restart time in the future', () => {
+  const dir = tmp();
+  fs.writeFileSync(path.join(dir, 'unit.state'), 'UptimeUs=100\nNowMs=5\n');
+  assert.equal(host.readUnitState(dir), undefined);
+  fs.writeFileSync(path.join(dir, 'unit.state'), 'ActiveState=active\nNRestarts=1\nExecMainStartTimestampMonotonic=500\nUptimeUs=100\nNowMs=1000\n');
+  assert.equal(host.readUnitState(dir).lastRestartAt, undefined);
 });
 
 test('readEndResult', () => {

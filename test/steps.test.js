@@ -154,6 +154,13 @@ test('container: job, the Docker socket does not answer: not monitored, docker-m
   assert.equal(readKv(env.GITHUB_OUTPUT).reason, 'docker-missing');
 });
 
+test('container: job, Docker fails while the report gets 401: the reason is no-credential', async () => {
+  const env = pkgEnv();
+  const r = await runMain(deps(env, fakeFetch([401]), { api: fakeEngine({ 'GET /containers/': 'throw' }), inContainer: () => true, hostname: () => 'x' }));
+  assert.equal(r.reason, 'no-credential');
+  assert.equal(readKv(env.GITHUB_OUTPUT).reason, 'no-credential');
+});
+
 test('container: job, the launcher cannot run: not monitored with the launcher error', async () => {
   const env = pkgEnv();
   const api = fakeEngine({ 'GET /containers/jobctr': selfInspect(env) }, () => false);

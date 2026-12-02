@@ -209,10 +209,14 @@ async function runMain(deps) {
     gh.addSummary(`### ARMO protection\n\n:warning: Not monitored: the sensor did not start (\`${reason}\`). The job result is not changed.\n`, env);
     return { launch: 'starting', started: false, reason };
   };
-  if (!pkg) {
-    await launching;
-    return fail('binary-download-failed', `no sensor package is pinned for ${arch} in this action release`);
-  }
+  // A failure while the report is in flight: wait for its answer, so the
+  // messages keep their order and a rejected credential is the reason.
+  const failAfterReport = async (reason, detail) => {
+    const l = await launching;
+    if (l.credentialRejected) return fail('no-credential', 'ARMO rejected the credential');
+    return fail(reason, detail);
+  };
+  if (!pkg) return failAfterReport('binary-download-failed', `no sensor package is pinned for ${arch} in this action release`);
 
   // 5. How to reach the host: sudo on a plain job, the launcher in a container: job.
   if (jobInContainer) {
@@ -223,7 +227,7 @@ async function runMain(deps) {
     } catch (err) {
       self = { ok: false, detail: (err && err.code) || 'the Docker socket does not answer' };
     }
-    if (!self.ok) return fail('docker-missing', self.detail);
+    if (!self.ok) return failAfterReport('docker-missing', self.detail);
     runner = host.launcherRunner(api, { image: self.image, hostDir: self.hostDir, workDir, arch, now: d.now });
     // The host path is not saved: the runner rewrites host paths in the state
     // of a container: job. The post step asks Docker again.
@@ -231,7 +235,7 @@ async function runMain(deps) {
   } else {
     runner = host.sudoRunner(d.exec);
     const ok = runner.available(left());
-    if (!ok.ok) return fail('unknown', ok.detail);
+    if (!ok.ok) return failAfterReport('unknown', ok.detail);
     gh.saveState('delivery', 'sudo', env);
   }
   const hostDir = runner.kind === 'launcher' ? runner.hostDir : workDir;
@@ -302,7 +306,7 @@ async function runMain(deps) {
     gh.saveState('ready-at', at, env);
     gh.info(`ARMO: sensor ready after ${((d.now() - startedMs) / 1000).toFixed(1)} s from the step start.`);
     mark('ready');
-    gh.info(`ARMO: timing, seconds from the step start: start attempted reported ${phases.reported}, host access ${phases['host-access']}, package ${phases.package}, unit started ${phases.unit}, ready ${phases.ready}; start script ms: ${host.readStartTimes(workDir, d.fsx) || 'n/a'}.`);
+    gh.info(`ARMO: timing, seconds from the step start: host access ${phases['host-access']}, report answer and host files ready ${phases.reported}, package ${phases.package}, unit started ${phases.unit}, ready ${phases.ready}; start script ms: ${host.readStartTimes(workDir, d.fsx) || 'n/a'}.`);
     if (ready.restarts > 0) gh.warning(`ARMO: the sensor restarted ${ready.restarts} time(s) during start-up.`);
     // The agent waits up to 5 s for the host rules; false means it gave up
     // and runs with the rules it has (it keeps fetching them).

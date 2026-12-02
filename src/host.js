@@ -36,18 +36,23 @@ function envFile(env) {
     .join('\n') + '\n';
 }
 
-// `put NAME` writes stdin to $D/NAME as root without following a link that
-// job code planted there: a new random file (mktemp: O_EXCL, never an
-// existing name) in the same folder, then a rename over NAME (-T: never into
-// a folder). The rename replaces a link; it does not write through it. A $D
-// that is itself a link is skipped. Never fails the calling script.
+// `put NAME` writes stdin to $D/NAME as root without ever opening a path
+// that job code can change. In a subshell: enter $D (and check that it is
+// $D, not a link to another folder), create a new 0700 root folder there
+// (mktemp -d), enter it (the job cannot add or swap anything inside), write
+// the file there, then rename it over ../NAME (-T: never into a folder). The
+// rename replaces a planted link; it never writes through it. Never fails
+// the calling script.
 const PUT = [
-  'put() {',
-  '  [ -d "$D" ] && [ ! -L "$D" ] || { cat >/dev/null; return 0; }',
-  '  t=$(mktemp "$D/.armo.XXXXXX" 2>/dev/null) || { cat >/dev/null; return 0; }',
-  '  if cat > "$t" && chmod 0644 "$t" && mv -fT "$t" "$D/$1"; then return 0; fi',
-  '  rm -f "$t"; return 0',
-  '}',
+  'put() (',
+  '  cd -P -- "$D" 2>/dev/null && [ "$(pwd -P)" = "$D" ] || { cat >/dev/null; exit 0; }',
+  '  t=$(mktemp -d .armo.XXXXXX 2>/dev/null) || { cat >/dev/null; exit 0; }',
+  '  cd -- "$t" || { cat >/dev/null; exit 0; }',
+  '  umask 022',
+  '  cat > f && mv -fT f "../$1"',
+  '  cd .. && rmdir -- "$t" 2>/dev/null',
+  '  exit 0',
+  ')',
 ].join('\n');
 
 // The start script. `hd` is the work folder as the host sees it.
@@ -123,8 +128,10 @@ function mirrorScript() {
     'while :; do',
     // ExecMainStartTimestampMonotonic: when the current agent process started
     // (after a restart: the restart time), in microseconds since boot.
-    `  { systemctl show ${UNIT} -p ActiveState -p SubState -p NRestarts -p MainPID -p ExecMainStatus -p ExecMainCode -p ExecMainStartTimestampMonotonic 2>/dev/null; ` +
-      `echo "UptimeUs=$(awk '{printf "%d", $1*1000000}' /proc/uptime)"; echo "NowMs=$(date +%s%3N)"; } | put unit.state`,
+    // Only a successful reading replaces unit.state: a failed systemctl call
+    // must not look like a stopped unit.
+    `  if s=$(systemctl show ${UNIT} -p ActiveState -p SubState -p NRestarts -p MainPID -p ExecMainStatus -p ExecMainCode -p ExecMainStartTimestampMonotonic 2>/dev/null) && [ -n "$s" ]; then ` +
+      `{ printf '%s\\n' "$s"; echo "UptimeUs=$(awk '{printf "%.0f", $1*1000000}' /proc/uptime)"; echo "NowMs=$(date +%s%3N)"; } | put unit.state; fi`,
     `  if [ -f ${RUN_DIR}/status.json ]; then put status.json < ${RUN_DIR}/status.json; fi`,
     `  if [ ! -e "$D/log-ready" ] && grep -qF ${shq(READY_LINE)} ${LOG_FILE} 2>/dev/null; then : | put log-ready; fi`,
     '  sleep 0.5',
@@ -406,9 +413,12 @@ function readUnitState(dir, fsx) {
     const startUs = Number(out.ExecMainStartTimestampMonotonic);
     const upUs = Number(out.UptimeUs);
     const nowMs = Number(out.NowMs);
-    if (restarts > 0 && startUs > 0 && upUs > 0 && nowMs > 0) {
-      lastRestartAt = new Date(nowMs - Math.round((upUs - startUs) / 1000)).toISOString();
+    // Only a plausible time: the process started before the sample.
+    if (restarts > 0 && startUs > 0 && upUs >= startUs && nowMs > 0) {
+      const t = nowMs - Math.round((upUs - startUs) / 1000);
+      if (t <= nowMs) lastRestartAt = new Date(t).toISOString();
     }
+    if (!out.ActiveState) return undefined; // no reading, not "stopped"
     return {
       active: out.ActiveState === 'active',
       state: out.ActiveState,

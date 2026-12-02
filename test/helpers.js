@@ -31,6 +31,7 @@ function jobEnv(extra) {
       'INPUT_ACCOUNT-ID': 'test-account-0001',
       'INPUT_ACCESS-KEY': 'test-key-0001',
       'INPUT_API-URL': 'api.example.com',
+      'INPUT_END-GRACE-SECONDS': '0',
     },
     files,
     extra || {},

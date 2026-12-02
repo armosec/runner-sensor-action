@@ -44,8 +44,17 @@ function summaryFor(s, launch) {
   return `### ARMO sensor\n\n:warning: The sensor stopped before the job ended${code}. Monitoring stopped early. The job result is not changed.\n`;
 }
 
+// Seconds from an input, clamped, with a default.
+function seconds(value, def, max) {
+  const n = Number(value);
+  if (value === '' || !Number.isFinite(n)) return def;
+  return Math.min(max, Math.max(0, n));
+}
+
+const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
 async function runPost(deps) {
-  const d = Object.assign({ env: process.env, fetchImpl: globalThis.fetch, run: undefined }, deps || {});
+  const d = Object.assign({ env: process.env, fetchImpl: globalThis.fetch, run: undefined, sleep: defaultSleep }, deps || {});
   const env = d.env;
   const unitId = gh.getState('unit-id', env);
   if (!unitId) return { sent: false, why: 'no unit' };
@@ -54,6 +63,22 @@ async function runPost(deps) {
   const s = sensorState(launch, gh.getState('sensor-reason', env), inspected);
   if (inspected.exists && inspected.restarts > 0) {
     gh.warning(`The ARMO sensor restarted ${inspected.restarts} time(s) during the job.`);
+  }
+
+  // The last flush: the agent ran until the end of the job. Give it a moment
+  // for the events of the last step, then stop it with a time limit so it
+  // sends what it has queued (spike: an event in the last second was lost in
+  // 2 of 4 jobs). The report says "running": the agent ran for the whole job.
+  if (s.state === 'running') {
+    const graceSec = seconds(gh.getInput('end-grace-seconds', env), 2, 30);
+    const flushSec = seconds(gh.getInput('flush-timeout-seconds', env), 5, 30);
+    if (graceSec > 0) await d.sleep(graceSec * 1000);
+    const stopped = sensor.stopContainer(flushSec, d.run);
+    if (stopped.ok) {
+      gh.info(`ARMO: sensor stopped after its last flush (${(stopped.waitedMs / 1000).toFixed(1)} s).`);
+    } else {
+      gh.warning(`ARMO: the sensor did not stop cleanly (${stopped.detail}). Its last events can be lost.`);
+    }
   }
 
   const text = summaryFor(s, launch);

@@ -36,6 +36,14 @@ inputs:
     description: Longest wait for the sensor to be ready. After it, the job continues and the sensor keeps starting.
     required: false
     default: '60'
+  end-grace-seconds:
+    description: At the end of the job, wait this long for the sensor to process the last events, then stop it.
+    required: false
+    default: '2'
+  flush-timeout-seconds:
+    description: Longest wait for the sensor to send its last events after the stop signal.
+    required: false
+    default: '5'
 outputs:
   unit-id:
     description: The ID of this job's monitored unit.

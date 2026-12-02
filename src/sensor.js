@@ -126,6 +126,20 @@ function inspectContainer(run, timeoutMs) {
   }
 }
 
+// Stops the agent at the end of the job so it can flush its last events.
+// `docker stop` sends SIGTERM and waits up to flushSec, then kills. The agent's
+// bounded last flush (contract 16.5) runs on SIGTERM. Returns { ok, waitedMs, detail? }.
+function stopContainer(flushSec, run, nowFn) {
+  const now = nowFn || Date.now;
+  const start = now();
+  const r = (run || defaultRun)(
+    ['stop', '--time', String(flushSec), CONTAINER],
+    { timeoutMs: (flushSec + 10) * 1000 },
+  );
+  if (r.status === 0) return { ok: true, waitedMs: now() - start };
+  return { ok: false, waitedMs: now() - start, detail: r.timedOut ? 'docker stop timed out' : firstLine(r.stderr) };
+}
+
 function logsContain(pattern, run, timeoutMs) {
   const r = (run || defaultRun)(['logs', '--tail', '5000', CONTAINER], { timeoutMs });
   return r.status === 0 && (r.stdout + r.stderr).includes(pattern);
@@ -168,5 +182,6 @@ module.exports = {
   runArgs,
   startContainer,
   inspectContainer,
+  stopContainer,
   waitReady,
 };

@@ -185,6 +185,40 @@ test('the main and post entry points exit 0 in an empty environment', () => {
   }
 });
 
+test('post step: waits the grace time, stops the sensor for its last flush, then reports', async () => {
+  const env = jobEnv({ 'INPUT_SENSOR-IMAGE-ARCHIVE': '/tmp/a.tar.gz', 'INPUT_END-GRACE-SECONDS': '2', 'INPUT_FLUSH-TIMEOUT-SECONDS': '4' });
+  const f = fakeFetch([200]);
+  await runMain(deps(env, f, healthyDocker()));
+  const run = healthyDocker();
+  const order = [];
+  const sleep = async (ms) => { order.push(`sleep ${ms}`); };
+  const origPosts = f.posts().length;
+  await runPost({ env: postEnv(env), fetchImpl: f, run, sleep });
+  const stop = run.calls.find((c) => c.args[0] === 'stop');
+  assert.deepEqual(stop.args, ['stop', '--time', '4', 'armo-sensor']);
+  assert.deepEqual(order, ['sleep 2000']);
+  assert.equal(f.posts().length, origPosts + 1);
+  assert.equal(f.posts().at(-1).body.entries[0].sensor.state, 'running');
+});
+
+test('post step: a failed stop still sends the report', async () => {
+  const env = jobEnv({ 'INPUT_SENSOR-IMAGE-ARCHIVE': '/tmp/a.tar.gz' });
+  const f = fakeFetch([200]);
+  await runMain(deps(env, f, healthyDocker()));
+  const run = healthyDocker({ stop: { status: 1, stderr: 'daemon error\n' } });
+  const p = await runPost({ env: postEnv(env), fetchImpl: f, run });
+  assert.equal(p.sent, true);
+});
+
+test('post step: no stop when the sensor is not running', async () => {
+  const env = jobEnv({ 'INPUT_SENSOR-IMAGE-ARCHIVE': '/tmp/a.tar.gz' });
+  const f = fakeFetch([200]);
+  await runMain(deps(env, f, healthyDocker()));
+  const run = healthyDocker({ inspect: { stdout: '{"Running":false,"ExitCode":2}|0\n' } });
+  await runPost({ env: postEnv(env), fetchImpl: f, run });
+  assert.equal(run.calls.some((c) => c.args[0] === 'stop'), false);
+});
+
 test('post step without a main step does nothing', async () => {
   const f = fakeFetch();
   const r = await runPost({ env: jobEnv(), fetchImpl: f, run: healthyDocker() });

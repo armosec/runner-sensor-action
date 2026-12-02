@@ -25,9 +25,15 @@ the ARMO host agent on the runner VM and tells ARMO that the step ran. It never 
 | Step | File | What it does |
 |---|---|---|
 | Main | `src/main.js` (`runMain`) | Reads the job identity, decides start or skip, sends the "start attempted" message (`launch` entry), starts the sensor image through the Docker socket, waits until the sensor is ready |
-| Post | `src/post.js` (`runPost`) | Reads the sensor container state, sends the "job end report" (`report` entry), writes a warning to the job summary when the sensor did not run for the whole job |
+| Post | `src/post.js` (`runPost`) | Reads the sensor container state. When the sensor runs: waits `end-grace-seconds` (default 2), then stops it with `docker stop --time <flush-timeout-seconds>` (default 5) so it sends its last events (`stopContainer`). Then sends the "job end report" (`report` entry) and writes a warning to the job summary when the sensor did not run for the whole job |
 
-The post step runs with the default `post-if`, so it also runs when the job fails.
+The post step runs with the default `post-if`, so it also runs when the job fails. The action is
+the first step, so its post step runs last, after the post steps of the other actions.
+
+Why the stop: the agent spike found that an event in the last second of a job was lost in 2 of
+4 jobs. `docker stop` sends SIGTERM, which starts the agent's bounded last flush (contract
+section 16.5), and kills the agent when the time limit ends. A failed stop gives a warning; the
+report is still sent.
 
 ## Messages
 

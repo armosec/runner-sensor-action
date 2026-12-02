@@ -49,6 +49,10 @@ runners). `container:` jobs need the Docker socket (GitHub mounts it); the job i
 image. The action skips Windows, macOS, self-hosted runners and `ubuntu-slim`, with a notice.
 When the action cannot start the sensor, the job shows "not monitored" with the reason.
 
+GitHub runs no JavaScript action in two kinds of `container:` jobs, so this step cannot run there:
+an Alpine image on an arm64 runner, and a distroless image (no C++ runtime for GitHub's Node).
+`continue-on-error: true` on the step keeps those jobs green.
+
 If a secret is missing, the step names the missing input in a warning. Store the key as a
 Dependabot secret too, so Dependabot runs are covered.
 

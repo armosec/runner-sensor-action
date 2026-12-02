@@ -105,10 +105,14 @@ an ARMO host, both over https, with no redirect. One try and one retry inside 10
 
 ## Known limits
 
-- No package is published yet (`sensor-artifact.json` is empty).
-- The key file, the status file and `SIGUSR1` as job end need runner mode in the agent. Until
-  then the test workflow uses `key-in-env`, readiness comes from the log line, and `SIGUSR1`
-  stops today's agent without a flush.
+- `sensor-artifact.json` pins the runner-mode test build of a private test repo. A private
+  release needs a token to download, so the hosted tests pass the same file with
+  `sensor-package` (checked against the pin). The production pin comes with the public sensor
+  artifact.
+- GitHub runs no JavaScript action in an Alpine job container on an arm64 runner, or in a
+  distroless job container. The step cannot run there; `continue-on-error` keeps the job green.
+- In a `container:` job the runner rewrites host paths in the saved step state into container
+  paths, so the post step asks the Docker API for the host path again (`inspectSelf`).
 - Job code with sudo, or with the Docker socket in a `container:` job, is root on the host. It
   can read the key and stop the sensor. Use the limited agent key.
 

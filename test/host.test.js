@@ -1,0 +1,132 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const host = require('../src/host');
+const { fakeEngine, hostWrites, json } = require('./helpers');
+
+const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'host-'));
+
+test('envFile: systemd format, quotes escaped, bad names dropped', () => {
+  const f = host.envFile({ A: 'say "hi"\\', 'BAD-NAME': 'x', EMPTY: '', B: '{"a":1}' });
+  assert.equal(f, 'A="say \\"hi\\"\\\\"\nB="{\\"a\\":1}"\n');
+});
+
+test('startScript: unit with restart on failure, not after SIGUSR1; key moved to a root-only file', () => {
+  const s = host.startScript('/home/runner/work/_temp/armo-sensor');
+  assert.match(s, /D='\/home\/runner\/work\/_temp\/armo-sensor'/);
+  assert.match(s, /systemd-run --quiet --unit=armo-sensor --collect -p Restart=on-failure -p RestartSec=1 -p RestartPreventExitStatus=SIGUSR1/);
+  assert.match(s, /install -m 0400 -o 0 -g 0 "\$D\/key" \/run\/armo-key\/access-key/);
+  assert.match(s, /rm -f "\$D\/key" "\$D\/agent.env"/);
+  assert.match(s, /--unit=armo-sensor-mirror/);
+  assert.ok(!s.includes('test-key'));
+});
+
+test('endScript: SIGUSR1 to the main process, a 5 s wait, stop, key folder deleted', () => {
+  const s = host.endScript('/w', 5);
+  assert.match(s, /systemctl kill --kill-whom=main -s SIGUSR1 armo-sensor/);
+  assert.match(s, /-lt 50/);
+  assert.match(s, /rm -rf \/run\/armo-key/);
+});
+
+test('writeWorkFiles: key and env 0600, never in the scripts', () => {
+  const dir = tmp();
+  host.writeWorkFiles(dir, { env: { A: '1' }, accessKey: 'secret-value' });
+  assert.equal(fs.statSync(path.join(dir, 'key')).mode & 0o777, 0o600);
+  assert.equal(fs.statSync(path.join(dir, 'agent.env')).mode & 0o777, 0o600);
+  assert.ok(!fs.readFileSync(path.join(dir, 'mirror.sh'), 'utf8').includes('secret-value'));
+});
+
+test('inspectSelf: the job image and the host path of the work folder', async () => {
+  const api = fakeEngine({
+    'GET /containers/abc': json(200, {
+      Config: { Image: 'node:22-alpine' },
+      Mounts: [
+        { Source: '/home/runner/work', Destination: '/__w' },
+        { Source: '/home/runner/work/_temp', Destination: '/__w/_temp' },
+      ],
+    }),
+  });
+  const r = await host.inspectSelf(api, 'abc', '/__w/_temp/armo-sensor', 1000);
+  assert.deepEqual(r, { ok: true, image: 'node:22-alpine', hostDir: '/home/runner/work/_temp/armo-sensor' });
+  const none = await host.inspectSelf(api, 'abc', '/elsewhere', 1000);
+  assert.equal(none.ok, false);
+});
+
+test('launcherBody: host nsenter through the host loader, root, privileged, host PID; any image', () => {
+  const b = host.launcherBody('gcr.io/distroless/base-debian12', '/home/runner/work/_temp/armo-sensor/start.sh', 'arm64', true);
+  assert.equal(b.User, '0:0');
+  assert.deepEqual(b.Entrypoint, ['/armo-host/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1']);
+  assert.deepEqual(b.Cmd.slice(0, 3), ['--library-path', '/armo-host/usr/lib/aarch64-linux-gnu', '/armo-host/usr/bin/nsenter']);
+  assert.deepEqual(b.Cmd.slice(-2), ['/bin/sh', '/home/runner/work/_temp/armo-sensor/start.sh']);
+  assert.equal(b.HostConfig.Privileged, true);
+  assert.equal(b.HostConfig.PidMode, 'host');
+  assert.deepEqual(b.HostConfig.Mounts, [{ Type: 'bind', Source: '/', Target: '/armo-host', ReadOnly: true }]);
+  const own = host.launcherBody('ubuntu:24.04', '/x/start.sh', 'x64', false);
+  assert.deepEqual(own.Entrypoint, ['nsenter']);
+  assert.equal(own.HostConfig.Mounts, undefined);
+});
+
+test('launcherRunner: falls back to the image nsenter, then reports both errors', async () => {
+  let n = 0;
+  const api = fakeEngine({}, () => (++n === 2));
+  const r = host.launcherRunner(api, { image: 'i', hostDir: '/h/armo-sensor', workDir: '/w/armo-sensor', arch: 'x64' });
+  const ok = await r.runScript('/w/armo-sensor/start.sh', 5000);
+  assert.equal(ok.ok, true);
+  const creates = api.calls.filter((c) => c.path.startsWith('/containers/create'));
+  assert.equal(creates.length, 2);
+  assert.deepEqual(creates[0].opts.json.Cmd.slice(-1), ['/h/armo-sensor/start.sh']);
+  const bad = host.launcherRunner(fakeEngine({}, () => false), { image: 'i', hostDir: '/h', workDir: '/w', arch: 'x64' });
+  const fail = await bad.runScript('/w/start.sh', 5000);
+  assert.equal(fail.ok, false);
+  assert.match(fail.detail, /exit 1.*with the image's nsenter: exit 1/);
+});
+
+test('sudoRunner: sudo -n /bin/sh <script>', async () => {
+  const calls = [];
+  const exec = (cmd, args) => { calls.push([cmd, ...args]); return { status: 0 }; };
+  const r = host.sudoRunner(exec);
+  assert.equal(r.available().ok, true);
+  assert.equal((await r.runScript('/w/start.sh', 1000)).ok, true);
+  assert.deepEqual(calls[1], ['sudo', '-n', '/bin/sh', '/w/start.sh']);
+});
+
+test('waitReady: ready from the log line or the status file, only when the unit is active', async () => {
+  const a = tmp();
+  hostWrites(a);
+  assert.equal((await host.waitReady(a, { deadlineAt: Date.now() + 1000, pollMs: 1 })).ready, true);
+  const b = tmp();
+  hostWrites(b, { ready: 'none', status: { state: 'ready' }, restarts: 1 });
+  const rb = await host.waitReady(b, { deadlineAt: Date.now() + 1000, pollMs: 1 });
+  assert.deepEqual([rb.ready, rb.restarts], [true, 1]);
+  const c = tmp();
+  hostWrites(c, { ready: 'none', status: { state: 'error', error: 'probes-failed' } });
+  assert.equal((await host.waitReady(c, { deadlineAt: Date.now() + 1000, pollMs: 1 })).reason, 'probes-failed');
+});
+
+test('waitReady: a unit that was active and stopped is sensor-exited; nothing is start-timeout', async () => {
+  const dir = tmp();
+  hostWrites(dir, { ready: 'none' });
+  let flips = 0;
+  const fsx = {
+    readFileSync: (p, e) => {
+      if (p.endsWith('unit.state') && ++flips > 1) return 'ActiveState=failed\nNRestarts=0\nExecMainStatus=2\n';
+      return fs.readFileSync(p, e);
+    },
+    existsSync: fs.existsSync,
+  };
+  const r = await host.waitReady(dir, { deadlineAt: Date.now() + 1000, pollMs: 1 }, fsx);
+  assert.deepEqual([r.reason, r.exitCode], ['sensor-exited', 2]);
+  const empty = await host.waitReady(tmp(), { deadlineAt: Date.now() + 30, pollMs: 5 });
+  assert.equal(empty.reason, 'start-timeout');
+});
+
+test('readEndResult', () => {
+  const dir = tmp();
+  fs.writeFileSync(path.join(dir, 'end.result'), 'exited 12\n');
+  assert.deepEqual(host.readEndResult(dir), { exited: true, waitedMs: 1200 });
+  fs.writeFileSync(path.join(dir, 'end.result'), 'timeout\n');
+  assert.deepEqual(host.readEndResult(dir), { exited: false });
+});

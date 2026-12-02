@@ -44,6 +44,8 @@ function reportEntry({ unitId, reportedAt, action, sensor, ci }) {
   if (sensor.exitCode !== undefined) s.exitCode = sensor.exitCode;
   if (sensor.reason) s.reason = sensor.reason;
   if (sensor.lastStatusAt) s.lastStatusAt = sensor.lastStatusAt;
+  // Additive (plan 23.14, proposal 3): the unit restarted during the job.
+  if (sensor.restarts > 0) s.restarts = sensor.restarts;
   return {
     type: 'report',
     reason: 'job-end',

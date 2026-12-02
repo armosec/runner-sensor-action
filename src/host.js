@@ -1,0 +1,330 @@
+'use strict';
+// Runs the sensor on the host as the systemd unit `armo-sensor` (plan 23.14).
+// One host script for both job types:
+//   - plain job: the script runs with `sudo -n`;
+//   - `container:` job: a launcher container from the job's own image,
+//     privileged and in the host PID namespace, runs the host's own nsenter
+//     through the host's dynamic loader, so the job image needs no sh or
+//     nsenter (distroless works). The agent itself always runs on the host.
+// A small mirror unit copies the unit state and the agent's status file into
+// the work folder, so the action reads the same files on both job types.
+
+const fs = require('node:fs');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+
+const UNIT = 'armo-sensor';
+const MIRROR_UNIT = 'armo-sensor-mirror';
+const RUN_DIR = '/run/armo/runner-sensor';
+const KEY_DIR = '/run/armo-key';
+const KEY_FILE = `${KEY_DIR}/access-key`;
+const ENV_FILE = `${KEY_DIR}/agent.env`;
+const LOG_FILE = `${RUN_DIR}/agent.log`;
+const READY_LINE = 'started open tracing'; // agents without a status file
+const LAUNCHER = 'armo-sensor-launch';
+const HOST_ROOT = '/armo-host';
+
+function shq(v) {
+  return `'${String(v).replace(/'/g, `'\\''`)}'`;
+}
+
+// systemd EnvironmentFile format: KEY="value" with C escapes.
+function envFile(env) {
+  return Object.entries(env)
+    .filter(([k, v]) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(k) && v !== undefined && v !== '')
+    .map(([k, v]) => `${k}="${String(v).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/[\r\n]+/g, ' ')}"`)
+    .join('\n') + '\n';
+}
+
+// The start script. `hd` is the work folder as the host sees it.
+function startScript(hd) {
+  return [
+    'set -e',
+    `D=${shq(hd)}`,
+    'install -D -m 0755 "$D/pkg/host-agent" /usr/sbin/host-agent',
+    'install -D -m 0644 "$D/pkg/config.json" /etc/host-agent/config.json',
+    'install -D -m 0644 "$D/pkg/ig-config.yaml" /root/.ig/config.yaml',
+    `install -d -m 0755 ${RUN_DIR} /var/lib/host-agent/profiles`,
+    `install -d -m 0700 ${KEY_DIR}`,
+    `install -m 0400 -o 0 -g 0 "$D/key" ${KEY_FILE}`,
+    `install -m 0400 -o 0 -g 0 "$D/agent.env" ${ENV_FILE}`,
+    'rm -f "$D/key" "$D/agent.env"',
+    `install -m 0755 -o 0 -g 0 "$D/mirror.sh" ${RUN_DIR}/mirror.sh`,
+    `rm -f ${RUN_DIR}/status.json ${LOG_FILE} "$D/unit.state" "$D/status.json" "$D/log-ready" "$D/end.result"`,
+    `systemctl stop ${UNIT} ${MIRROR_UNIT} 2>/dev/null || true`,
+    `systemctl reset-failed ${UNIT} ${MIRROR_UNIT} 2>/dev/null || true`,
+    // Restart after a crash, not after the job-end signal (SIGUSR1).
+    `systemd-run --quiet --unit=${UNIT} --collect -p Restart=on-failure -p RestartSec=1 ` +
+      `-p RestartPreventExitStatus=SIGUSR1 -p UMask=0077 -p EnvironmentFile=${ENV_FILE} ` +
+      `-p StandardOutput=append:${LOG_FILE} -p StandardError=append:${LOG_FILE} /usr/sbin/host-agent`,
+    `systemd-run --quiet --unit=${MIRROR_UNIT} --collect -p UMask=0022 /bin/sh ${RUN_DIR}/mirror.sh "$D"`,
+    '',
+  ].join('\n');
+}
+
+// Copies the unit state, the status file and a "log ready" marker into $1,
+// twice a second. Root-owned copy under /run, so job steps cannot change it.
+function mirrorScript() {
+  return [
+    'D="$1"',
+    'while :; do',
+    `  systemctl show ${UNIT} -p ActiveState -p SubState -p NRestarts -p MainPID -p ExecMainStatus -p ExecMainCode > "$D/unit.tmp" 2>/dev/null && mv -f "$D/unit.tmp" "$D/unit.state"`,
+    `  if [ -f ${RUN_DIR}/status.json ]; then cp -f ${RUN_DIR}/status.json "$D/status.tmp" && mv -f "$D/status.tmp" "$D/status.json"; fi`,
+    `  if [ ! -f "$D/log-ready" ] && grep -qF ${shq(READY_LINE)} ${LOG_FILE} 2>/dev/null; then : > "$D/log-ready"; fi`,
+    '  sleep 0.5',
+    'done',
+    '',
+  ].join('\n');
+}
+
+// The end script: job-end signal, wait up to waitSec for the last flush,
+// stop both units, delete the key folder. Writes the wait result to the work folder.
+function endScript(hd, waitSec) {
+  const tenths = Math.max(1, Math.round(waitSec * 10));
+  return [
+    `D=${shq(hd)}`,
+    `systemctl kill --kill-whom=main -s SIGUSR1 ${UNIT} 2>/dev/null || true`,
+    'i=0',
+    `while systemctl is-active -q ${UNIT} && [ "$i" -lt ${tenths} ]; do sleep 0.1; i=$((i+1)); done`,
+    `if systemctl is-active -q ${UNIT}; then echo timeout > "$D/end.result"; else echo "exited $i" > "$D/end.result"; fi`,
+    `systemctl stop ${UNIT} ${MIRROR_UNIT} 2>/dev/null || true`,
+    `rm -rf ${KEY_DIR}`,
+    '',
+  ].join('\n');
+}
+
+// Writes the files the start script needs into the work folder (as the job
+// sees it). The key and env files are 0600 and the start script moves them.
+function writeWorkFiles(dir, { env, accessKey }) {
+  fs.mkdirSync(dir, { recursive: true });
+  const w = (name, content, mode) => {
+    const p = path.join(dir, name);
+    fs.rmSync(p, { force: true });
+    fs.writeFileSync(p, content, { mode });
+  };
+  w('key', accessKey, 0o600);
+  w('agent.env', envFile(env), 0o600);
+  w('mirror.sh', mirrorScript(), 0o644);
+}
+
+function writeScript(dir, name, content) {
+  const p = path.join(dir, name);
+  fs.rmSync(p, { force: true });
+  fs.writeFileSync(p, content, { mode: 0o644 });
+  return p;
+}
+
+// ---- Plain job: sudo -------------------------------------------------------
+
+function defaultExec(cmd, args, opts) {
+  const r = spawnSync(cmd, args, { encoding: 'utf8', timeout: (opts && opts.timeoutMs) || 15000, stdio: ['ignore', 'pipe', 'pipe'] });
+  return { status: r.status, stdout: r.stdout || '', stderr: r.stderr || '', timedOut: Boolean(r.error && r.error.code === 'ETIMEDOUT') };
+}
+
+function firstLine(s) {
+  return String(s || '').trim().split('\n').pop().slice(0, 200);
+}
+
+function sudoRunner(exec) {
+  const run = exec || defaultExec;
+  return {
+    kind: 'sudo',
+    available(timeoutMs) {
+      const r = run('sudo', ['-n', 'true'], { timeoutMs: Math.min(5000, timeoutMs || 5000) });
+      return r.status === 0 ? { ok: true } : { ok: false, detail: 'sudo is not allowed without a password' };
+    },
+    async runScript(scriptPath, timeoutMs) {
+      const r = run('sudo', ['-n', '/bin/sh', scriptPath], { timeoutMs });
+      if (r.status === 0) return { ok: true };
+      return { ok: false, detail: r.timedOut ? 'timed out' : firstLine(r.stderr) || `exit ${r.status}` };
+    },
+  };
+}
+
+// ---- container: job: the Docker socket launcher ----------------------------
+
+const LOADERS = {
+  x64: { loader: '/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2', libs: '/usr/lib/x86_64-linux-gnu' },
+  arm64: { loader: '/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1', libs: '/usr/lib/aarch64-linux-gnu' },
+};
+
+function apiError(res) {
+  let msg = '';
+  try {
+    msg = JSON.parse(res.body.toString('utf8')).message || '';
+  } catch (err) {
+    msg = res.body.toString('utf8');
+  }
+  return `HTTP ${res.status}${msg ? `: ${String(msg).split('\n')[0].slice(0, 200)}` : ''}`;
+}
+
+// The job container's image and the host path of `dir`, from the Docker API.
+async function inspectSelf(api, containerId, dir, timeoutMs) {
+  const res = await api.request('GET', `/containers/${encodeURIComponent(containerId)}/json`, { timeoutMs });
+  if (res.status !== 200) return { ok: false, detail: `inspect of the job container: ${apiError(res)}` };
+  const c = JSON.parse(res.body.toString('utf8'));
+  let best;
+  for (const m of c.Mounts || []) {
+    const dest = String(m.Destination || '').replace(/\/+$/, '');
+    if (dir === dest || dir.startsWith(`${dest}/`)) {
+      if (!best || dest.length > best.dest.length) best = { dest, source: m.Source };
+    }
+  }
+  if (!best) return { ok: false, detail: `the work folder ${dir} is not on a host mount` };
+  return { ok: true, image: c.Config && c.Config.Image, hostDir: best.source + dir.slice(best.dest.length) };
+}
+
+// The container body that runs `sh <hostScript>` on the host. useHostNsenter:
+// the host's nsenter through the host's loader (any job image), else the
+// image's own nsenter.
+function launcherBody(image, hostScript, arch, useHostNsenter) {
+  const ns = ['-t', '1', '-m', '-u', '-i', '-n', '-p', '--', '/bin/sh', hostScript];
+  const l = LOADERS[arch] || LOADERS.x64;
+  const body = {
+    Image: image,
+    User: '0:0',
+    Entrypoint: useHostNsenter ? [`${HOST_ROOT}${l.loader}`] : ['nsenter'],
+    Cmd: useHostNsenter ? ['--library-path', `${HOST_ROOT}${l.libs}`, `${HOST_ROOT}/usr/bin/nsenter`, ...ns] : ns,
+    HostConfig: { Privileged: true, PidMode: 'host', NetworkMode: 'none' },
+  };
+  if (useHostNsenter) body.HostConfig.Mounts = [{ Type: 'bind', Source: '/', Target: HOST_ROOT, ReadOnly: true }];
+  return body;
+}
+
+async function runLauncher(api, body, timeoutMs, now) {
+  const clock = now || Date.now;
+  const end = clock() + timeoutMs;
+  const left = () => Math.max(1000, end - clock());
+  await api.request('DELETE', `/containers/${LAUNCHER}?force=1`, { timeoutMs: left() }).catch(() => {});
+  const created = await api.request('POST', `/containers/create?name=${LAUNCHER}`, { json: body, timeoutMs: left() });
+  if (created.status !== 201) return { ok: false, detail: `create: ${apiError(created)}` };
+  try {
+    const started = await api.request('POST', `/containers/${LAUNCHER}/start`, { timeoutMs: left() });
+    if (started.status !== 204) return { ok: false, detail: `start: ${apiError(started)}` };
+    const waited = await api.request('POST', `/containers/${LAUNCHER}/wait`, { timeoutMs: left() });
+    const code = waited.status === 200 ? JSON.parse(waited.body.toString('utf8')).StatusCode : -1;
+    if (code === 0) return { ok: true };
+    const logs = await api.request('GET', `/containers/${LAUNCHER}/logs?stdout=1&stderr=1&tail=5`, { timeoutMs: left() }).catch(() => undefined);
+    const text = logs && logs.status === 200 ? logs.body.toString('utf8').replace(/[^\x20-\x7e\n]/g, '') : '';
+    return { ok: false, detail: `exit ${code}${text ? `: ${firstLine(text)}` : ''}` };
+  } catch (err) {
+    return { ok: false, detail: (err && err.code) || 'launcher error' };
+  } finally {
+    await api.request('DELETE', `/containers/${LAUNCHER}?force=1`, { timeoutMs: 5000 }).catch(() => {});
+  }
+}
+
+function launcherRunner(api, { image, hostDir, workDir, arch, now }) {
+  return {
+    kind: 'launcher',
+    hostDir,
+    // A script path in the work folder, as the host sees it.
+    hostPath(p) {
+      return hostDir + p.slice(workDir.length);
+    },
+    async runScript(scriptPath, timeoutMs) {
+      const hostScript = hostDir + scriptPath.slice(workDir.length);
+      const first = await runLauncher(api, launcherBody(image, hostScript, arch, true), timeoutMs, now);
+      if (first.ok) return first;
+      // The host's loader path can differ; try the image's own nsenter.
+      const second = await runLauncher(api, launcherBody(image, hostScript, arch, false), timeoutMs, now);
+      return second.ok ? second : { ok: false, detail: `${first.detail}; with the image's nsenter: ${second.detail}` };
+    },
+  };
+}
+
+// ---- Reading the mirror ----------------------------------------------------
+
+function readUnitState(dir, fsx) {
+  try {
+    const out = {};
+    for (const line of String((fsx || fs).readFileSync(path.join(dir, 'unit.state'), 'utf8')).split('\n')) {
+      const i = line.indexOf('=');
+      if (i > 0) out[line.slice(0, i)] = line.slice(i + 1).trim();
+    }
+    return {
+      active: out.ActiveState === 'active',
+      state: out.ActiveState,
+      restarts: Number(out.NRestarts) || 0,
+      exitStatus: out.ExecMainStatus === undefined ? undefined : Number(out.ExecMainStatus),
+    };
+  } catch (err) {
+    return undefined;
+  }
+}
+
+function readStatus(dir, fsx) {
+  try {
+    return JSON.parse((fsx || fs).readFileSync(path.join(dir, 'status.json'), 'utf8'));
+  } catch (err) {
+    return undefined;
+  }
+}
+
+function logReady(dir, fsx) {
+  return (fsx || fs).existsSync(path.join(dir, 'log-ready'));
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Waits until the agent is ready and alive, it fails, or the deadline passes.
+async function waitReady(dir, { deadlineAt, pollMs }, fsx, nowFn) {
+  const now = nowFn || Date.now;
+  const start = now();
+  const poll = pollMs || 250;
+  let everActive = false;
+  for (;;) {
+    const unit = readUnitState(dir, fsx);
+    if (unit) {
+      if (unit.active) everActive = true;
+      if (!unit.active && everActive && unit.state !== 'activating') {
+        return { ready: false, reason: 'sensor-exited', exitCode: unit.exitStatus, waitedMs: now() - start };
+      }
+      const status = readStatus(dir, fsx);
+      if (status && status.state === 'error') {
+        return { ready: false, reason: status.error === 'probes-failed' ? 'probes-failed' : 'unknown', waitedMs: now() - start };
+      }
+      if (unit.active && ((status && status.state === 'ready') || (!status && logReady(dir, fsx)))) {
+        return { ready: true, restarts: unit.restarts, waitedMs: now() - start };
+      }
+    }
+    if (now() >= deadlineAt) return { ready: false, reason: 'start-timeout', waitedMs: now() - start };
+    await sleep(Math.min(poll, Math.max(0, deadlineAt - now())));
+  }
+}
+
+function readEndResult(dir, fsx) {
+  try {
+    const s = String((fsx || fs).readFileSync(path.join(dir, 'end.result'), 'utf8')).trim();
+    if (s === 'timeout') return { exited: false };
+    const m = s.match(/^exited (\d+)/);
+    return m ? { exited: true, waitedMs: Number(m[1]) * 100 } : undefined;
+  } catch (err) {
+    return undefined;
+  }
+}
+
+module.exports = {
+  UNIT,
+  KEY_FILE,
+  ENV_FILE,
+  READY_LINE,
+  LAUNCHER,
+  shq,
+  envFile,
+  startScript,
+  mirrorScript,
+  endScript,
+  writeWorkFiles,
+  writeScript,
+  sudoRunner,
+  inspectSelf,
+  launcherBody,
+  runLauncher,
+  launcherRunner,
+  readUnitState,
+  readStatus,
+  logReady,
+  waitReady,
+  readEndResult,
+};

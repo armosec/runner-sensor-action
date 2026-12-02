@@ -2,6 +2,7 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const zlib = require('node:zlib');
 const docker = require('../src/docker');
 
 // A job environment with fake GitHub values (RFC 2606 names only).
@@ -13,6 +14,7 @@ function jobEnv(extra) {
     GITHUB_STEP_SUMMARY: path.join(dir, 'summary'),
   };
   for (const f of Object.values(files)) fs.writeFileSync(f, '');
+  fs.mkdirSync(path.join(dir, 'temp'));
   return Object.assign(
     {
       GITHUB_REPOSITORY_ID: '123456',
@@ -29,6 +31,7 @@ function jobEnv(extra) {
       RUNNER_ENVIRONMENT: 'github-hosted',
       RUNNER_OS: 'Linux',
       RUNNER_ARCH: 'X64',
+      RUNNER_TEMP: path.join(dir, 'temp'),
       'INPUT_ACCOUNT-ID': 'test-account-0001',
       'INPUT_ACCESS-KEY': 'test-key-0001',
       'INPUT_API-URL': 'api-test.armosec.io',
@@ -75,26 +78,70 @@ function fakeFetch(statuses) {
 
 const json = (status, obj) => ({ status, body: Buffer.from(JSON.stringify(obj)) });
 
-// A fake Docker Engine API. `routes` maps "METHOD /path-prefix" to a response
-// ({ status, body }), a function (path, opts, calls) => response, or 'throw'.
-// The longest matching prefix wins.
-function fakeEngine(routes) {
+// A tar with the given files { name: content }.
+function tarOf(files, extra) {
+  const parts = [];
+  for (const [name, content] of Object.entries(files)) {
+    parts.push(docker.tarOneFile(name, content, name === 'host-agent' ? 0o755 : 0o644).subarray(0, -1024));
+  }
+  for (const e of extra || []) parts.push(e);
+  parts.push(Buffer.alloc(1024, 0));
+  return Buffer.concat(parts);
+}
+
+const PKG_FILES = { 'host-agent': 'agent-binary', 'config.json': '{}', 'ig-config.yaml': 'a: 1\n' };
+
+// Writes a .tar.zst (or .tar.gz) package and returns its path.
+function makePackage(format, files, extra) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pkg-'));
+  const tar = tarOf(files || PKG_FILES, extra);
+  const data = format === 'gz' ? zlib.gzipSync(tar) : zlib.zstdCompressSync(tar);
+  const p = path.join(dir, `pkg.tar.${format === 'gz' ? 'gz' : 'zst'}`);
+  fs.writeFileSync(p, data);
+  return p;
+}
+
+// What the host units write into the work folder.
+function hostWrites(workDir, { active = true, restarts = 0, exitStatus = 0, ready = 'log', status } = {}) {
+  fs.mkdirSync(workDir, { recursive: true });
+  fs.writeFileSync(path.join(workDir, 'unit.state'), `ActiveState=${active ? 'active' : 'failed'}\nSubState=${active ? 'running' : 'failed'}\nNRestarts=${restarts}\nMainPID=4242\nExecMainStatus=${exitStatus}\n`);
+  if (ready === 'log') fs.writeFileSync(path.join(workDir, 'log-ready'), '');
+  if (status) fs.writeFileSync(path.join(workDir, 'status.json'), JSON.stringify(status));
+}
+
+// A fake sudo: `sudo -n true` answers opts.sudo; `sudo -n /bin/sh <script>`
+// calls opts.onScript(scriptPath) to play the host.
+function fakeExec(opts) {
+  const o = opts || {};
+  const calls = [];
+  const run = (cmd, args) => {
+    calls.push({ cmd, args });
+    if (o.sudo === false) return { status: 1, stdout: '', stderr: 'sudo: a password is required' };
+    if (args[1] === '/bin/sh' && o.onScript) {
+      const r = o.onScript(args[2], fs.readFileSync(args[2], 'utf8'));
+      if (r === false) return { status: 1, stdout: '', stderr: 'systemd-run: failed' };
+    }
+    return { status: 0, stdout: '', stderr: '' };
+  };
+  run.calls = calls;
+  return run;
+}
+
+// A fake Docker Engine API for the launcher. `routes` maps "METHOD /path-prefix"
+// to a response, a function (path, opts, calls) => response, or 'throw'.
+function fakeEngine(routes, onLaunch) {
   const calls = [];
   const table = Object.assign({
-    'GET /_ping': { status: 200, body: Buffer.from('OK') },
-    'POST /images/load': { status: 200, body: Buffer.from('{"stream":"Loaded image: host-agent:test\\n"}\n') },
-    'POST /images/create': { status: 200, body: Buffer.from('{"status":"Downloaded"}\n') },
-    'GET /images/': json(200, { Id: 'sha256:' + '1'.repeat(64) }),
-    'POST /containers/create': json(201, { Id: 'abcdef1234567890abcdef' }),
-    'PUT /containers/': { status: 200, body: Buffer.alloc(0) },
-    'POST /containers/abcdef1234567890abcdef/start': { status: 204, body: Buffer.alloc(0) },
-    'GET /containers/armo-sensor/json': json(200, { State: { Running: true, ExitCode: 0 } }),
-    'GET /containers/armo-sensor/archive': { status: 404, body: Buffer.alloc(0) },
-    'GET /containers/armo-sensor/logs': { status: 200, body: Buffer.from('starting\nstarted open tracing\n') },
-    'POST /containers/armo-sensor/kill': { status: 204, body: Buffer.alloc(0) },
-    'POST /containers/armo-sensor/wait': json(200, { StatusCode: 0 }),
+    'GET /containers/': json(404, { message: 'no such container' }),
+    'POST /containers/create': json(201, { Id: 'launch123' }),
+    'POST /containers/armo-sensor-launch/start': { status: 204, body: Buffer.alloc(0) },
+    'POST /containers/armo-sensor-launch/wait': (p, opts, all) => {
+      const create = all.filter((c) => c.path.startsWith('/containers/create')).at(-1);
+      const ok = onLaunch ? onLaunch(create.opts.json) : true;
+      return json(200, { StatusCode: ok === false ? 1 : 0 });
+    },
+    'GET /containers/armo-sensor-launch/logs': { status: 200, body: Buffer.from('nsenter: failed') },
     'DELETE /containers/': { status: 204, body: Buffer.alloc(0) },
-    'DELETE /volumes/': { status: 204, body: Buffer.alloc(0) },
   }, routes || {});
   const keys = Object.keys(table).sort((a, b) => b.length - a.length);
   return {
@@ -112,55 +159,15 @@ function fakeEngine(routes) {
   };
 }
 
-// A status file as the archive API returns it.
-function statusArchive(obj) {
-  return { status: 200, body: docker.tarOneFile('status.json', JSON.stringify(obj), 0o644) };
+// The job container as the Docker API shows it: RUNNER_TEMP mounted from the host.
+function selfInspect(env, image) {
+  return json(200, {
+    Config: { Image: image || 'ubuntu:24.04' },
+    Mounts: [
+      { Source: '/home/runner/work', Destination: path.dirname(env.RUNNER_TEMP) },
+      { Source: '/home/runner/work/_temp', Destination: env.RUNNER_TEMP },
+    ],
+  });
 }
 
-// A fake child-process runner for the binary path. `tar` creates the package
-// files in the target folder; `grep` answers opts.grep (default 0, found).
-function fakeExec(opts) {
-  const o = opts || {};
-  const calls = [];
-  const run = (cmd, args, options) => {
-    calls.push({ cmd, args, input: options && options.input });
-    if (cmd === 'tar') {
-      const dir = args[args.indexOf('-C') + 1];
-      for (const f of o.tarFiles || ['host-agent', 'config.json', 'ig-config.yaml']) fs.writeFileSync(path.join(dir, f), 'x');
-      for (const f of o.tarLinks || []) {
-        fs.rmSync(path.join(dir, f), { force: true });
-        fs.symlinkSync('/etc/hostname', path.join(dir, f));
-      }
-      return { status: 0, stdout: '', stderr: '' };
-    }
-    if (args.includes('grep')) return { status: o.grep === undefined ? 0 : o.grep, stdout: '', stderr: '' };
-    if (args.includes('kill') && o.onKill) o.onKill();
-    if (o.sudo === false) return { status: 1, stdout: '', stderr: 'a password is required' };
-    return { status: 0, stdout: '', stderr: '' };
-  };
-  run.calls = calls;
-  return run;
-}
-
-// A fake file reader for /run/armo/runner-sensor and /proc.
-function fakeFs(opts) {
-  const state = Object.assign({ pid: 4242, alive: true, status: undefined, comm: 'host-agent' }, opts || {});
-  return {
-    state,
-    readFileSync: (p) => {
-      if (p === `/proc/${state.pid}/comm`) return `${state.comm}\n`;
-      if (p.endsWith('agent.pid')) {
-        if (!state.pid) throw Object.assign(new Error('no pid'), { code: 'ENOENT' });
-        return `${state.pid}\n`;
-      }
-      if (p.endsWith('status.json')) {
-        if (!state.status) throw Object.assign(new Error('no status'), { code: 'ENOENT' });
-        return JSON.stringify(state.status);
-      }
-      throw Object.assign(new Error('unexpected read'), { code: 'ENOENT' });
-    },
-    existsSync: (p) => p === `/proc/${state.pid}` && state.alive,
-  };
-}
-
-module.exports = { jobEnv, readKv, postEnv, fakeFetch, fakeEngine, statusArchive, json, fakeExec, fakeFs };
+module.exports = { jobEnv, readKv, postEnv, fakeFetch, json, tarOf, makePackage, PKG_FILES, hostWrites, fakeExec, fakeEngine, selfInspect };

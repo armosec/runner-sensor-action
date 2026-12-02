@@ -1,14 +1,16 @@
 'use strict';
-// Main step: check, send "start attempted" (launch), start the sensor, wait
-// until it is ready (action design, section 1). Fail open: one deadline for
-// the whole step, a watchdog, and exit code 0 on every path.
+// armo-protection, main step: check the inputs and the runner, send "start
+// attempted" (launch), start the sensor binary on the host as a systemd unit,
+// wait until it is ready and alive. One delivery way (plan 23.14): plain job
+// with sudo, `container:` job with the Docker socket launcher. Fail open: one
+// deadline for the step, a watchdog, exit code 0 on every path.
 
 // Installed before any require, so a load error or a stray exception also
 // ends with exit code 0.
 if (require.main === module) {
   const failOpen = (err) => {
     const why = String((err && err.message) || err).replace(/[\r\n%]+/g, ' ').slice(0, 300);
-    process.stdout.write(`::warning title=ARMO sensor::The ARMO sensor step failed open: ${why}. The job continues.\n`);
+    process.stdout.write(`::warning title=ARMO protection::The ARMO protection step failed open: ${why}. The job continues.\n`);
     process.exitCode = 0;
   };
   process.on('uncaughtException', failOpen);
@@ -19,11 +21,11 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const gh = require('./gh');
-const binary = require('./binary');
 const identity = require('./identity');
 const report = require('./report');
-const sensor = require('./sensor');
 const docker = require('./docker');
+const host = require('./host');
+const pkgmod = require('./package');
 const ctx = require('./context');
 
 const DISCOVERY_TIMEOUT_MS = 5000;
@@ -53,19 +55,24 @@ function outcome(env, status, reason) {
   if (reason) gh.setOutput('reason', reason, env);
 }
 
+function workDirOf(env) {
+  return path.join(env.RUNNER_TEMP || os.tmpdir(), 'armo-sensor');
+}
+
 // deps lets the tests replace the outside world.
 async function runMain(deps) {
   const d = Object.assign(
     {
       env: process.env,
       fetchImpl: globalThis.fetch,
-      api: undefined, // Docker Engine API; built from the socket when absent
-      exec: undefined, // child processes of the binary path (sudo, tar)
-      fsx: undefined, // file reads of the binary path (/proc, status file)
-      versions: undefined, // sensor-artifact.json
       facts: undefined,
       dockerSocket,
       inContainer,
+      api: undefined, // Docker Engine API (container: jobs)
+      exec: undefined, // child processes (sudo)
+      fsx: undefined, // reads of the mirror files
+      versions: undefined, // sensor-artifact.json
+      hostname: os.hostname,
       randomHex: undefined,
       now: Date.now,
     },
@@ -81,58 +88,68 @@ async function runMain(deps) {
 
   const apiUrl = gh.getInput('api-url', env) || 'api.armosec.io';
   const enabled = gh.getBooleanInput('enabled', true, env);
-  let delivery = (gh.getInput('delivery', env) || 'auto').toLowerCase();
-  if (!['auto', 'image', 'binary'].includes(delivery)) {
-    gh.warning(`delivery "${delivery}" is not auto, image or binary. The action uses auto.`);
-    delivery = 'auto';
-  }
   const timeoutSec = startTimeout(gh.getInput('start-timeout', env));
   const deadlineAt = startedMs + timeoutSec * 1000;
   const left = () => Math.max(1000, deadlineAt - d.now());
-  // The release pins the sensor artifact (design D10); inputs override it for tests.
-  const versions = d.versions || binary.readVersions(VERSIONS_FILE);
-  const image = gh.getInput('sensor-image', env) || versions.image || '';
-  const archive = gh.getInput('sensor-image-archive', env);
   const keyInEnv = gh.getBooleanInput('key-in-env', false, env);
   const ci = identity.readCiIdentity(env, gh.getInput('check-run-id', env));
   const unitId = identity.makeUnitId(ci, d.randomHex);
   const action = ctx.actionInfo(env);
+  const workDir = workDirOf(env);
 
   gh.saveState('unit-id', unitId, env);
   gh.saveState('step-started-at', stepStartedAt, env);
+  gh.saveState('work-dir', workDir, env);
   gh.setOutput('unit-id', unitId, env);
 
-  // 1. Check: start, or skip with a reason (design section 4).
-  let skip; // { reason, detail }
-  const socket = d.dockerSocket();
-  if (!enabled) {
-    skip = { reason: 'skipped-disabled', detail: 'the workflow turned the sensor off (enabled: false)' };
-  } else {
-    const det = identity.detectRunner(env, d.facts);
-    if (!det.supported) {
-      skip = { reason: 'skipped-unsupported', detail: det.detail };
-    } else if (!socket && d.inContainer()) {
-      skip = {
-        reason: 'skipped-unsupported',
-        detail: 'the job runs in a container with no Docker socket (for example ubuntu-slim). Move the job to a standard GitHub-hosted runner, for example ubuntu-24.04',
-      };
-    }
+  // 1. Inputs first, with a message that names the missing value (plan 23.13).
+  const missing = [];
+  if (!customerGuid) missing.push('account-id');
+  if (!accessKey) missing.push('access-key');
+  if (missing.length === 2) {
+    gh.notice('ARMO protection is off for this job: the inputs account-id and access-key are empty. A pull request from a fork, or a Dependabot run without Dependabot secrets, gets no secrets. Nothing is reported.');
+    gh.saveState('launch', 'no-credential', env);
+    outcome(env, 'not-protected', 'no-credential');
+    return { launch: 'no-credential' };
   }
-
-  // 2. The credential and the report host.
-  const haveCredential = Boolean(customerGuid && accessKey);
-  if (!haveCredential) {
-    gh.notice('No ARMO credential (account-id and access-key). A pull request from a fork gets no secrets. The sensor does not run and nothing is reported.');
+  if (missing.length === 1) {
+    gh.warning(`ARMO protection is off for this job: the input ${missing[0]} is empty. Set it from a secret, for example ${missing[0] === 'access-key' ? 'secrets.ARMO_ACCESS_KEY' : 'secrets.ARMO_ACCOUNT_ID'}. Nothing is reported.`);
     gh.saveState('launch', 'no-credential', env);
     outcome(env, 'not-protected', 'no-credential');
     return { launch: 'no-credential' };
   }
   if (!report.apiHostAllowed(apiUrl)) {
-    gh.warning('api-url is not an ARMO API host. Nothing is sent and the sensor does not run.');
+    gh.warning(`ARMO protection is off for this job: the input api-url ("${report.apiHostPort(apiUrl) || apiUrl}") is not an ARMO API host, for example api.armosec.io. Nothing is sent.`);
     gh.saveState('launch', 'api-url-not-allowed', env);
     outcome(env, 'not-protected', 'unknown');
     return { launch: 'api-url-not-allowed' };
   }
+
+  // 2. The runner: start, or skip with a reason (design section 4).
+  let skip; // { reason, detail }
+  const socket = d.dockerSocket();
+  const jobInContainer = d.inContainer();
+  if (!enabled) {
+    skip = { reason: 'skipped-disabled', detail: 'the workflow turned it off (enabled: false)' };
+  } else {
+    const det = identity.detectRunner(env, d.facts);
+    if (!det.supported) {
+      skip = { reason: 'skipped-unsupported', detail: det.detail };
+    } else if (jobInContainer && !socket) {
+      skip = {
+        reason: 'skipped-unsupported',
+        detail: 'the job runs in a container without the Docker socket (for example ubuntu-slim). Move the job to a standard GitHub-hosted runner, for example ubuntu-24.04',
+      };
+    }
+  }
+
+  // 3. The package: start the download now, in parallel with the rest (plan 23.13).
+  const arch = identity.normaliseArch(env.RUNNER_ARCH, process.arch);
+  const versions = d.versions || pkgmod.readVersions(VERSIONS_FILE);
+  const pkg = skip ? undefined : pkgmod.packageFor(arch, versions, gh.getInput('sensor-package', env), gh.getInput('sensor-package-sha256', env));
+  const download = pkg ? pkgmod.fetchAndUnpack(pkg, path.join(workDir, 'pkg'), d.fetchImpl, left()) : undefined;
+
+  // 4. "Start attempted": before the sensor starts, also when it is skipped.
   let receiverUrl;
   try {
     receiverUrl = await report.discoverReceiver(apiUrl, d.fetchImpl, Math.min(DISCOVERY_TIMEOUT_MS, left()));
@@ -140,8 +157,6 @@ async function runMain(deps) {
   } catch (err) {
     gh.warning(`Cannot find the ARMO report receiver (${report.errorCode(err)}). ARMO will show this job as not reported.`);
   }
-
-  // 3. "Start attempted": before the sensor starts, also when it is skipped.
   let credentialRejected = false;
   if (receiverUrl) {
     const msg = report.envelope({
@@ -155,7 +170,7 @@ async function runMain(deps) {
     if (res.ok) {
       gh.info(`ARMO: start attempted, reported (HTTP ${res.status}).`);
     } else if (res.stop) {
-      gh.warning(`ARMO rejected the credential (HTTP ${res.status}). Check the account-id and access-key secrets. The sensor does not start and nothing more is reported.`);
+      gh.warning(`ARMO rejected the credential (HTTP ${res.status}). Check the secrets behind account-id and access-key. The sensor does not start and nothing more is reported.`);
       gh.saveState('credential-rejected', 'true', env);
       credentialRejected = true;
     } else {
@@ -166,7 +181,7 @@ async function runMain(deps) {
   if (skip) {
     gh.saveState('launch', skip.reason, env);
     outcome(env, 'skipped');
-    if (skip.reason === 'skipped-unsupported') gh.notice(`The sensor does not run on this runner: ${skip.detail}.`);
+    if (skip.reason === 'skipped-unsupported') gh.notice(`ARMO protection does not run on this runner: ${skip.detail}.`);
     else gh.info(`ARMO: ${skip.detail}.`);
     return { launch: skip.reason };
   }
@@ -175,119 +190,113 @@ async function runMain(deps) {
   const fail = (reason, detail) => {
     gh.saveState('sensor-reason', reason, env);
     outcome(env, 'not-protected', reason);
-    gh.warning(`The ARMO sensor did not start (${reason}): ${detail}. The job continues without monitoring.`);
-    gh.addSummary(`### ARMO sensor\n\n:warning: Not protected: the sensor did not start (\`${reason}\`). The job result is not changed.\n`, env);
+    gh.warning(`ARMO protection did not start (${reason}): ${detail}. The job continues without monitoring.`);
+    gh.addSummary(`### ARMO protection\n\n:warning: Not monitored: the sensor did not start (\`${reason}\`). The job result is not changed.\n`, env);
     return { launch: 'starting', started: false, reason };
   };
   if (credentialRejected) return fail('no-credential', 'ARMO rejected the credential');
+  if (!pkg) return fail('binary-download-failed', `no sensor package is pinned for ${arch} in this action release`);
 
-  // 4. Pick the way (design D2, plan 23.12): the sudo binary on a plain job,
-  // the image through the Docker Engine API in a `container:` job. The binary
-  // needs a published binary package; until then a plain job uses the image.
-  const inJobContainer = d.inContainer();
-  const arch = identity.normaliseArch(env.RUNNER_ARCH, process.arch === 'x64' ? 'x64' : process.arch);
-  const artifact = binary.artifactFor(arch, versions, gh.getInput('sensor-binary-archive', env));
-  let mode;
-  if (delivery === 'image' || inJobContainer) {
-    mode = 'image';
-  } else if (delivery === 'binary') {
-    if (!artifact) return fail('binary-download-failed', 'no binary package is pinned for this action release');
-    if (!binary.sudoOk(d.exec, left())) return fail('unknown', 'sudo is not allowed on this runner');
-    mode = 'binary';
-  } else if (artifact && binary.sudoOk(d.exec, left())) {
-    mode = 'binary';
+  // 5. How to reach the host: sudo on a plain job, the launcher in a container: job.
+  let runner;
+  if (jobInContainer) {
+    const api = d.api || docker.connect(socket);
+    let self;
+    try {
+      self = await host.inspectSelf(api, d.hostname(), workDir, Math.min(5000, left()));
+    } catch (err) {
+      self = { ok: false, detail: (err && err.code) || 'the Docker socket does not answer' };
+    }
+    if (!self.ok) return fail('docker-missing', self.detail);
+    runner = host.launcherRunner(api, { image: self.image, hostDir: self.hostDir, workDir, arch, now: d.now });
+    gh.saveState('delivery', 'launcher', env);
+    gh.saveState('job-image', self.image, env);
+    gh.saveState('host-dir', self.hostDir, env);
   } else {
-    mode = 'image';
+    runner = host.sudoRunner(d.exec);
+    const ok = runner.available(left());
+    if (!ok.ok) return fail('unknown', ok.detail);
+    gh.saveState('delivery', 'sudo', env);
+    gh.saveState('host-dir', workDir, env);
   }
-  if (mode === 'image' && !socket) {
-    return fail('docker-missing', 'no Docker socket, and no binary package with sudo');
-  }
-  gh.saveState('delivery-mode', mode, env);
+  const hostDir = runner.kind === 'launcher' ? runner.hostDir : workDir;
 
-  // The agent's whole environment (design D8 and section 6). Nothing is
-  // inherited from the job.
+  // 6. The agent's whole environment (design D8 and section 6), as a
+  // root-only file. Nothing is inherited from the job.
   const agentEnv = {
     ARMO_RUNNER_MODE: 'github-hosted',
     ARMO_UNIT_ID: unitId,
     ARMO_CI: JSON.stringify(ci),
-    ARMO_DELIVERY_MODE: mode,
+    ARMO_DELIVERY_MODE: 'binary',
+    ARMO_SENSOR_REF: pkg.sha256 ? `sha256:${pkg.sha256}` : undefined,
     ARMO_ACTION_STARTED_AT: stepStartedAt,
-    ARMO_KEY_FILE: mode === 'image' ? sensor.KEY_FILE : binary.KEY_FILE,
+    ARMO_KEY_FILE: host.KEY_FILE,
     ARMO_STARTUP_GRACE: '2s',
     // Read by the host agent today.
     NODE_NAME: ctx.nodeName(),
     CUSTOMERGUID: customerGuid,
     API_URL: report.apiHostPort(apiUrl),
+    CONFIG_DIR: '/etc/host-agent',
+    QUEUE_DIR: '/var/lib/host-agent',
+    // Short start-up wait of today's agent (spike, plan 23.14).
+    PROCFSSCANINTERVAL: '2s',
   };
   if (keyInEnv) {
     // Test builds of the agent without runner mode read the key only from
     // the environment. Never use it with a real key outside tests.
     agentEnv.X_API_KEY = accessKey;
   }
+  host.writeWorkFiles(workDir, { env: agentEnv, accessKey });
+  const startPath = host.writeScript(workDir, 'start.sh', host.startScript(hostDir));
 
-  let ready;
-  if (mode === 'binary') {
-    const got = await binary.download(artifact, path.join(env.RUNNER_TEMP || os.tmpdir(), 'armo-sensor'), d.fetchImpl, left());
-    if (!got.ok) return fail(got.reason, got.detail);
-    agentEnv.ARMO_SENSOR_REF = artifact.sha256 ? `sha256:${artifact.sha256}` : undefined;
-    gh.saveState('sensor-ref', agentEnv.ARMO_SENSOR_REF || '', env);
-    const started = binary.start({ file: got.file, env: agentEnv, accessKey, workDir: env.RUNNER_TEMP || os.tmpdir(), deadlineAt, now: d.now }, d.exec);
-    if (!started.ok) return fail(started.reason, started.detail);
-    gh.info('ARMO: sensor binary started.');
-    ready = await binary.waitReady({ deadlineAt }, d.exec, d.fsx, d.now);
-  } else {
-    const api = d.api || docker.connect(socket);
-    const pinged = await sensor.ping(api, Math.min(5000, left()));
-    if (!pinged.ok) return fail('docker-missing', pinged.detail);
-    const prepared = await sensor.prepareImage(api, { image, archive, timeoutMs: left() });
-    if (!prepared.ok) return fail(prepared.reason, prepared.detail);
-    agentEnv.ARMO_SENSOR_REF = prepared.sensorRef;
-    gh.saveState('sensor-ref', prepared.sensorRef || '', env);
-    if (prepared.noId) gh.warning('ARMO: the sensor image ID could not be read. The report has no sensor reference.');
-    if (!archive && !image.includes('@sha256:')) {
-      gh.warning('sensor-image is not pinned by digest. Pin it as <image>@sha256:<digest>.');
-    }
-    // Before the create call: the post step then knows a key volume may exist.
-    gh.saveState('container-created', 'true', env);
-    const started = await sensor.startContainer(api, { image: prepared.image, env: agentEnv, accessKey, timeoutMs: left() });
-    if (!started.ok) return fail(started.reason, started.detail);
-    gh.info(`ARMO: sensor container ${started.containerId} started.`);
-    ready = await sensor.waitReady(api, { deadlineAt }, d.now);
+  // 7. Wait for the package, then start the unit on the host.
+  const got = await download;
+  if (!got.ok) {
+    fs.rmSync(path.join(workDir, 'key'), { force: true });
+    fs.rmSync(path.join(workDir, 'agent.env'), { force: true });
+    return fail(got.reason, got.detail);
   }
+  if (!pkg.sha256) gh.warning('The sensor package has no pinned checksum (test package).');
+  gh.saveState('sensor-ref', agentEnv.ARMO_SENSOR_REF || `sha256:${got.sha256}`, env);
+  const started = await runner.runScript(startPath, left());
+  fs.rmSync(path.join(workDir, 'key'), { force: true });
+  fs.rmSync(path.join(workDir, 'agent.env'), { force: true });
+  if (!started.ok) return fail(runner.kind === 'launcher' ? 'docker-missing' : 'unknown', `the host start failed: ${started.detail}`);
+  gh.saveState('unit-started', 'true', env);
+  gh.info(`ARMO: sensor unit started (${runner.kind}); package ready after ${(got.ms / 1000).toFixed(1)} s.`);
 
-  // 5. Ready, inside the deadline.
+  // 8. Ready and alive, inside the deadline.
+  const ready = await host.waitReady(workDir, { deadlineAt }, d.fsx, d.now);
   if (ready.ready) {
     const at = new Date(d.now()).toISOString();
     gh.saveState('ready-at', at, env);
-    gh.info(`ARMO: sensor ready after ${(ready.waitedMs / 1000).toFixed(1)} s.`);
-    gh.addSummary(`### ARMO sensor\n\nProtected from ${at}.\n`, env);
+    gh.info(`ARMO: sensor ready after ${((d.now() - startedMs) / 1000).toFixed(1)} s from the step start.`);
+    if (ready.restarts > 0) gh.warning(`ARMO: the sensor restarted ${ready.restarts} time(s) during start-up.`);
+    gh.addSummary(`### ARMO protection\n\nMonitored from ${at}.\n`, env);
     outcome(env, 'protected');
     return { launch: 'starting', started: true, ready: true };
   }
   if (ready.reason === 'start-timeout') {
-    // The design reports a start that missed the deadline as start-timeout;
-    // the agent keeps starting and the post step reads its real state.
     gh.saveState('sensor-reason', 'start-timeout', env);
     gh.warning(`The ARMO sensor is not ready after ${timeoutSec} s. The job continues; steps before it is ready are not monitored.`);
     outcome(env, 'not-protected', 'start-timeout');
     return { launch: 'starting', started: true, ready: false };
   }
-  const reason = ready.reason === 'sensor-exited' ? 'sensor-exited' : ready.reason;
-  gh.saveState('sensor-reason', reason, env);
-  outcome(env, 'not-protected', reason);
-  const code = ready.exitCode === undefined ? '' : ` (exit code ${ready.exitCode})`;
-  gh.warning(`The ARMO sensor stopped during start-up${code} (${reason}). The job continues without monitoring.`);
-  gh.addSummary(`### ARMO sensor\n\n:warning: Not protected: the sensor stopped during start-up (\`${reason}\`). The job result is not changed.\n`, env);
-  return { launch: 'starting', started: false, reason };
+  gh.saveState('sensor-reason', ready.reason, env);
+  outcome(env, 'not-protected', ready.reason);
+  const code = ready.exitCode === undefined ? '' : ` (exit status ${ready.exitCode})`;
+  gh.warning(`The ARMO sensor stopped during start-up${code} (${ready.reason}). The job continues without monitoring.`);
+  gh.addSummary(`### ARMO protection\n\n:warning: Not monitored: the sensor stopped during start-up (\`${ready.reason}\`). The job result is not changed.\n`, env);
+  return { launch: 'starting', started: false, reason: ready.reason };
 }
 
-module.exports = { runMain, startTimeout };
+module.exports = { runMain, startTimeout, workDirOf };
 
 if (require.main === module) {
   // Watchdog (design D6): the step never outlives its deadline by more than 5 s.
   const sec = startTimeout(gh.getInput('start-timeout'));
   setTimeout(() => {
-    process.stdout.write('::warning title=ARMO sensor::The ARMO sensor step reached its time limit. The job continues.\n');
+    process.stdout.write('::warning title=ARMO protection::The ARMO protection step reached its time limit. The job continues.\n');
     try {
       outcome(process.env, 'not-protected', 'start-timeout');
       gh.saveState('sensor-reason', 'start-timeout');
@@ -298,7 +307,7 @@ if (require.main === module) {
   }, (sec + 5) * 1000).unref();
   runMain()
     .catch((err) => {
-      gh.warning(`The ARMO sensor step failed open: ${err && err.message}. The job continues.`);
+      gh.warning(`The ARMO protection step failed open: ${err && err.message}. The job continues.`);
     })
     .finally(() => {
       process.exitCode = 0;

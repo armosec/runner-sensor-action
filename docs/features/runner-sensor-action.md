@@ -8,129 +8,115 @@ related_code:
   - action.yml
   - src/main.js
   - src/post.js
+  - src/host.js
+  - src/package.js
   - src/report.js
-  - src/sensor.js
   - src/docker.js
   - src/identity.js
 ---
 
-# Runner sensor action
+# armo-protection (the runner sensor action)
 
 ## Purpose
 
 A user adds this action as the first step of a job on a GitHub-hosted Linux runner. It starts
 the ARMO host agent on the runner VM and tells ARMO that the step ran. It never fails the job.
-It follows the action design (`action-design.md` in the epic folder of the docs hub) and the
-wire format of the sensor-backend contract, section 16.
+It follows the action design (`action-design.md` in the epic folder of the docs hub), the
+delivery decision of plan section 23.14 (one way: the binary, no sensor image), and the wire
+format of the sensor-backend contract, section 16.
 
 ## What each step does
 
 | Step | File | What it does |
 |---|---|---|
-| Main | `src/main.js` (`runMain`) | Checks the runner, the credential and `api-url`. Sends "start attempted" (`launch` entry). Loads or pulls the image, creates the container, copies the key file into it, starts it, and waits until the agent is ready. One deadline covers all of it (`start-timeout`, default 45 s). Writes outputs `status` and `reason`, and a summary line |
-| Post | `src/post.js` (`runPost`) | Reads the agent's state. When the agent runs: sends the job-end signal (`SIGUSR1`) and waits up to 5 s for its last flush (`jobEnd`). Deletes the container and the key volume (`cleanup`). Sends the "job end report" (`report` entry). Warns in the job summary when the sensor did not run for the whole job |
+| Main | `src/main.js` (`runMain`) | Checks the inputs (an error names the missing value), the runner and `api-url`. Starts the package download. Sends "start attempted" (`launch`). Prepares the host start in parallel with the download. Starts the agent on the host as the systemd unit `armo-sensor`. Waits until it is ready and alive. One deadline covers all of it (`start-timeout`, default 45 s). Outputs `status` and `reason`, and a summary line |
+| Post | `src/post.js` (`runPost`) | Reads the unit state. Sends the job-end signal (`SIGUSR1`), waits up to 5 s for the last flush, stops the unit and deletes the key folder. Sends the "job end report" (`report`), with `sensor.restarts` when the unit restarted. Warns in the job summary when the sensor did not run for the whole job or restarted |
 
 The post step runs with the default post condition, so it also runs when the job fails. The
 action is the first step, so its post step runs last. A watchdog ends the main step at its
 deadline plus 5 s and the post step at 20 s, with exit code 0.
 
-## Image or binary, per job type
+## One delivery way: the binary, as a systemd unit on the host
 
-| Job | Delivery |
+`src/host.js` writes one start script (`startScript`) for both job types. It installs the
+binary and its two configuration files, moves the key and the agent's environment into
+`/run/armo-key` (root-only, 0400), and starts two units:
+
+| Unit | What |
 |---|---|
-| `container:` job (the step runs in a container) | The image, through the Docker Engine API |
-| Plain job, a binary package is pinned for the CPU type, and `sudo -n` works | The sudo binary (`src/binary.js`) |
-| Plain job otherwise | The image, through the Docker Engine API |
+| `armo-sensor` | The agent. `Restart=on-failure`, but not after the job-end signal (`RestartPreventExitStatus=SIGUSR1`). Its only environment is the env file; its log is root-only |
+| `armo-sensor-mirror` | Copies the unit state (`systemctl show`), the agent's status file and a "log ready" marker into the work folder twice a second, so the action reads the same files on both job types |
 
-Reason (plan 23.12, action design D2): start-up is the same, but the image adds a load of 6 to
-17 s, and the binary keeps the agent and the key away from the `docker` group. The input
-`delivery` (`auto`, `image`, `binary`) forces a way.
+How the start script reaches the host:
 
-The release pins its sensor artifact in `sensor-artifact.json`: `image` (with digest) and
-`binary.<x64|arm64>` (`url` and `sha256`). A binary package is a tar.gz with `host-agent`,
-`config.json` and `ig-config.yaml`. Until the sensor stream publishes one, the file has no
-binary entry, so every plain job uses the image.
+| Job | Way |
+|---|---|
+| Plain job | `sudo -n /bin/sh start.sh` (`sudoRunner`) |
+| `container:` job | The Docker socket launcher (`launcherRunner`): one container from the job's own image, as root, privileged, in the host PID namespace, with the host's root mounted read-only. It runs the host's own `nsenter` through the host's dynamic loader, then `sh start.sh` in the host's namespaces. So the job image needs no `sh` or `nsenter`. If that fails, it tries the image's own `nsenter` |
 
-How the binary runs (`start` in `src/binary.js`): download over https, check the sha256, unpack,
-install with `sudo -n`, write the key file `/run/armo-key/access-key` (0400) and the agent's
-environment `/run/armo-key/agent.env` (0400) through stdin, then `sudo -n setsid -f` starts the
-agent with only that environment. No value goes on a command line. The agent's PID goes to
-`/run/armo/runner-sensor/agent.pid`, its log to a root-only file. The post step sends `SIGUSR1`
-to that PID, waits up to 5 s, and deletes `/run/armo-key`.
+The work folder is `RUNNER_TEMP/armo-sensor`. In a `container:` job the action finds its host
+path from the Docker API (`inspectSelf`: the job container's mounts).
 
-## Docker Engine API, no CLI
+## The package
 
-`src/docker.js` talks to the Docker Engine API on the unix socket. A `container:` job image often
-has no `docker` CLI, and host paths in the container body are resolved on the host, so the same
-code works on a plain job and in a `container:` job. The key file goes in with the archive API
-(`tarOneFile`), and the status file comes out with it (`untarFirstFile`).
+`src/package.js` downloads (or reads, for tests) the package, checks its sha256 and unpacks it
+in one stream, in Node: zstd (`.tar.zst`) or gzip. The job image needs no zstd or tar. Only
+regular files and folders unpack; a link, a device or a path outside the folder fails the start.
+The release pins the package per CPU type in `sensor-artifact.json` (`binary.<x64|arm64>`:
+`url`, `sha256`, `format`). Until the sensor stream publishes one, the file is empty and the
+action reports `binary-download-failed`; the tests pass a package with the test-only input
+`sensor-package`.
 
-`createBody` in `src/sensor.js` holds the container settings: privileged, host PID, host network,
-read-only root, an init process (so the agent gets the job-end signal), no restart policy (a
-restart would hide a crash), the documented host mounts, `/run/armo` from the host for the status
-file, and the volume `armo-sensor-key` for the key file.
+## Liveness
+
+"Ready" needs the unit active and the agent ready (status file `ready`, or for an agent without
+runner mode its log line `started open tracing`). The post step reads the unit again: an active
+unit is `running`, a stopped one is `exited` with its exit status. `NRestarts` above 0 gives a
+warning and `sensor.restarts` in the report (an additive field).
 
 ## The interface to the agent
 
-The agent gets only these variables. Nothing is inherited from the job, so `INPUT_*` values and
-the runner token never reach it.
-
-| Variable | Value |
-|---|---|
-| `ARMO_RUNNER_MODE` | `github-hosted` |
-| `ARMO_UNIT_ID` | The `unit.id` of the contract (`makeUnitId` in `src/identity.js`) |
-| `ARMO_CI` | The `ci` block as JSON (`readCiIdentity`) |
-| `ARMO_DELIVERY_MODE`, `ARMO_SENSOR_REF` | `image`, and the image digest or ID |
-| `ARMO_ACTION_STARTED_AT` | Start of the main step, RFC 3339 |
-| `ARMO_KEY_FILE` | `/run/armo-key/access-key`, root-only (mode 0400) |
-| `ARMO_STARTUP_GRACE` | `2s` |
-| `NODE_NAME`, `CUSTOMERGUID`, `API_URL` | Read by the host agent today |
-
-Readiness: the agent's status file `/run/armo/runner-sensor/status.json` (`state` `ready` or
-`error`). An agent without runner mode writes no status file; then the action waits for its log
-line `started open tracing`. The test-only input `key-in-env` also passes the key as `X_API_KEY`,
-for agent test builds that cannot read the key file.
+The env file holds only: `ARMO_RUNNER_MODE`, `ARMO_UNIT_ID`, `ARMO_CI` (the `ci` block as JSON),
+`ARMO_DELIVERY_MODE` (`binary`), `ARMO_SENSOR_REF`, `ARMO_ACTION_STARTED_AT`, `ARMO_KEY_FILE`,
+`ARMO_STARTUP_GRACE`, and what the host agent reads today: `NODE_NAME`, `CUSTOMERGUID`,
+`API_URL`, `CONFIG_DIR`, `QUEUE_DIR`, `PROCFSSCANINTERVAL` (2 s). The test-only input
+`key-in-env` also writes the key as `X_API_KEY`, for agent builds that cannot read the key file.
 
 ## Messages
 
 Both messages go to `POST /cloud/v1/monitoredUnits` on the report receiver, found by service
-discovery of `api-url`. `api-url` must be an ARMO API host (`apiHostAllowed`: `api.armosec.io`
-and its `api-<name>` variants) and the receiver must be an ARMO host, both over https, with no
-redirect. One try and one retry inside 10 seconds. HTTP 401, 402 and 403 stop the action: the
-sensor does not start and nothing more is sent. Logs show only error codes (`errorCode`).
+discovery of `api-url`. `api-url` must be an ARMO API host (`apiHostAllowed`) and the receiver
+an ARMO host, both over https, with no redirect. One try and one retry inside 10 seconds. HTTP
+401, 402 and 403 stop the action: the sensor does not start and nothing more is sent.
 
 ## Start or skip
 
 | Case | Result |
 |---|---|
+| `account-id` and `access-key` both empty (a fork pull request, Dependabot) | Notice, nothing sent, `reason` `no-credential` |
+| One of them empty | Warning that names the empty input |
+| `api-url` not allowed | Warning that names the value. Nothing sent |
 | Not Linux, or `RUNNER_ENVIRONMENT` is not `github-hosted` | `skipped-unsupported`, a notice |
-| In a container with no Docker socket (the `ubuntu-slim` shape) | `skipped-unsupported`, a notice that says to move the job |
+| In a container without the Docker socket (the `ubuntu-slim` shape) | `skipped-unsupported`, a notice that says to move the job |
 | `enabled: false` | `skipped-disabled` |
-| No `account-id` or `access-key` (a pull request from a fork) | Nothing is sent and nothing starts. Notice, `reason` `no-credential` |
-| `api-url` not allowed | Nothing is sent and nothing starts. Warning |
-| Docker does not answer | `never-started`, `docker-missing` |
-| `delivery: binary` and no binary package pinned | `never-started`, `binary-download-failed` |
-| `delivery: binary` and no `sudo -n` | `never-started`, `unknown` |
+| No package pinned, a bad checksum, a broken package | `never-started`, `binary-download-failed` |
+| Plain job without `sudo -n` | `never-started`, `unknown` |
+| `container:` job: the Docker socket does not answer, or the launcher fails | `never-started`, `docker-missing`, with the launcher error |
 
 ## Known limits
 
-- No binary package is published yet (`sensor-artifact.json` has no binary entry), so plain jobs
-  use the image until the sensor stream ships one.
-- When the binary is chosen and its download or start fails, the action does not try the image
-  next. The job shows "not protected" with the reason. A second try would spend the start-up
-  deadline twice.
-- The agent's key file, status file and job-end signal need runner mode in the agent. Until then
-  the test workflow uses `key-in-env`, readiness comes from the log line, and `SIGUSR1` stops the
-  agent without a flush.
-- A second use of the action in one job fails to start (the container name is in use) and fails
-  open.
+- No package is published yet (`sensor-artifact.json` is empty).
+- The key file, the status file and `SIGUSR1` as job end need runner mode in the agent. Until
+  then the test workflow uses `key-in-env`, readiness comes from the log line, and `SIGUSR1`
+  stops today's agent without a flush.
+- Job code with sudo, or with the Docker socket in a `container:` job, is root on the host. It
+  can read the key and stop the sensor. Use the limited agent key.
 
 ## Tests
 
-`test/` (run with `node --test 'test/**/*.test.js'`) uses a fake Engine API (`fakeEngine` in
-`test/helpers.js`). It covers the tar format, the container body, the key file, readiness from the
-status file and from the log line, the job-end signal, cleanup, the allow-list, and the main and
-post steps for: the normal path, no Docker, no socket, binary delivery, no network, bad
-credential, no credential, unsupported runner, the `ubuntu-slim` shape, a `container:` job,
-disabled, a sensor that exits, a missed deadline, and an agent that does not exit after the
-job-end signal.
+`test/` (run with `node --test 'test/**/*.test.js'`): the package stream (zstd, gzip, checksum,
+links refused), the host scripts and the launcher body, the mirror reading, and the main and
+post steps for: plain job, `container:` job, no socket, launcher failure, no sudo, host start
+failure, no package, bad checksum, input checks, bad credential, no network, unsupported runner,
+disabled, start-up deadline, a restart, a sensor that stops, an agent that does not exit after
+the job-end signal.

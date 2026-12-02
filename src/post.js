@@ -1,14 +1,15 @@
 'use strict';
-// Post step (action design, section 1, steps 6 to 9): read the agent's state,
-// send the job-end signal and wait for the last flush, delete the key file,
-// send the job end report, warn in the job summary. Fail open, 20 s at most.
+// armo-protection, post step (action design, section 1, steps 6 to 9): read
+// the sensor's state from the mirror, send the job-end signal and wait for the
+// last flush, delete the key, send the job end report, warn in the job
+// summary. Fail open, 20 s at most.
 
 // Installed before any require, so a load error or a stray exception also
 // ends with exit code 0.
 if (require.main === module) {
   const failOpen = (err) => {
     const why = String((err && err.message) || err).replace(/[\r\n%]+/g, ' ').slice(0, 300);
-    process.stdout.write(`::warning title=ARMO sensor::The ARMO job end report failed open: ${why}.\n`);
+    process.stdout.write(`::warning title=ARMO protection::The ARMO job end report failed open: ${why}.\n`);
     process.exitCode = 0;
   };
   process.on('uncaughtException', failOpen);
@@ -16,119 +17,114 @@ if (require.main === module) {
 }
 
 const fs = require('node:fs');
+const os = require('node:os');
 const gh = require('./gh');
 const identity = require('./identity');
 const report = require('./report');
-const sensor = require('./sensor');
-const binary = require('./binary');
 const docker = require('./docker');
+const host = require('./host');
 const ctx = require('./context');
 
-const FLUSH_WAIT_MS = 5000; // design D7: wait up to 5 s for the last flush
+const FLUSH_WAIT_SEC = 5; // design D7: wait up to 5 s for the last flush
 const POST_LIMIT_MS = 20000; // design D6: stop 5 s, send 10 s, margin 5 s
 const POST_DEADLINE_MS = 16000; // the step's own work; the watchdog is the backstop
 
-function dockerSocket() {
-  for (const p of ['/var/run/docker.sock', '/run/docker.sock']) {
-    if (fs.existsSync(p)) return p;
-  }
-  return '';
-}
-
 // From what the post step finds to the report's sensor block (design section 7).
-// found: { exists, running, exitCode, status, wasReady }
+// found: { unit, status, wasReady }
 function sensorState(launch, savedReason, found) {
   if (launch !== 'starting') return { state: 'not-launched' };
-  if (found.timedOut) {
-    // Docker did not answer: the agent's state is unknown. Never call it a crash.
-    return found.wasReady ? { state: 'exited', reason: 'unknown' } : { state: 'never-started', reason: savedReason || 'unknown' };
-  }
-  if (!found.exists) return { state: 'never-started', reason: savedReason || 'unknown' };
+  const unit = found.unit;
+  if (!unit) return { state: 'never-started', reason: savedReason || 'unknown' };
   const st = found.status || {};
-  if (found.running && (st.state === 'ready' || found.wasReady)) {
-    return { state: 'running', lastStatusAt: st.updatedAt || ctx.nowIso() };
+  const withRestarts = (s) => (unit.restarts > 0 ? Object.assign(s, { restarts: unit.restarts }) : s);
+  if (unit.active && (st.state === 'ready' || found.wasReady || found.logReady)) {
+    return withRestarts({ state: 'running', lastStatusAt: st.updatedAt || ctx.nowIso() });
   }
   if (st.state === 'error' && st.error === 'probes-failed') {
-    return found.wasReady || st.readyAt
-      ? { state: 'exited', exitCode: found.exitCode, reason: 'probes-failed' }
-      : { state: 'never-started', reason: 'probes-failed' };
+    return withRestarts(found.wasReady || st.readyAt
+      ? { state: 'exited', exitCode: unit.exitStatus, reason: 'probes-failed' }
+      : { state: 'never-started', reason: 'probes-failed' });
   }
-  if (!found.running && (found.wasReady || st.readyAt)) {
-    return { state: 'exited', exitCode: found.exitCode, reason: 'sensor-exited' };
+  if (!unit.active && (found.wasReady || st.readyAt)) {
+    return withRestarts({ state: 'exited', exitCode: unit.exitStatus, reason: 'sensor-exited' });
   }
-  return { state: 'never-started', reason: savedReason || 'unknown' };
+  return withRestarts({ state: 'never-started', reason: savedReason || 'unknown' });
 }
 
 function summaryFor(s) {
-  if (s.state === 'running' || s.state === 'not-launched') return undefined;
+  const lines = [];
   if (s.state === 'never-started') {
-    return `### ARMO sensor\n\n:warning: The sensor did not start (\`${s.reason}\`). This job was not monitored. The job result is not changed.\n`;
+    lines.push(`:warning: Not monitored: the sensor did not start (\`${s.reason}\`). The job result is not changed.`);
+  } else if (s.state === 'exited') {
+    const code = s.exitCode === undefined ? '' : ` (exit status ${s.exitCode})`;
+    lines.push(`:warning: Monitoring stopped early: the sensor stopped before the job ended${code} (\`${s.reason}\`). The job result is not changed.`);
   }
-  const code = s.exitCode === undefined ? '' : ` (exit code ${s.exitCode})`;
-  return `### ARMO sensor\n\n:warning: The sensor stopped before the job ended${code} (\`${s.reason}\`). Monitoring stopped early. The job result is not changed.\n`;
+  if (s.restarts > 0) {
+    lines.push(`:warning: The sensor restarted ${s.restarts} time(s). Each restart is a short gap in monitoring.`);
+  }
+  return lines.length ? `### ARMO protection\n\n${lines.join('\n\n')}\n` : undefined;
 }
 
 async function runPost(deps) {
-  const d = Object.assign({ env: process.env, fetchImpl: globalThis.fetch, api: undefined, dockerSocket, now: Date.now }, deps || {});
+  const d = Object.assign(
+    { env: process.env, fetchImpl: globalThis.fetch, api: undefined, exec: undefined, fsx: undefined, dockerSocket: () => (fs.existsSync('/var/run/docker.sock') ? '/var/run/docker.sock' : ''), now: Date.now },
+    deps || {},
+  );
   const env = d.env;
-  // One deadline for the post step, inside the 20 s watchdog.
   const deadlineAt = d.now() + POST_DEADLINE_MS;
   const left = () => Math.max(500, deadlineAt - d.now());
   const unitId = gh.getState('unit-id', env);
   if (!unitId) return { sent: false, why: 'no unit' };
   const launch = gh.getState('launch', env);
+  const workDir = gh.getState('work-dir', env) || os.tmpdir();
 
   let s = { state: 'not-launched' };
-  if (launch === 'starting' && gh.getState('delivery-mode', env) === 'binary') {
-    const pid = binary.readPid(d.fsx);
-    const status = pid ? binary.readStatus(d.fsx) : undefined;
+  if (launch === 'starting') {
     const found = {
-      exists: Boolean(pid),
-      running: binary.alive(pid, d.fsx),
-      status: status && !status.absent ? status : undefined,
+      unit: host.readUnitState(workDir, d.fsx),
+      status: host.readStatus(workDir, d.fsx),
       wasReady: Boolean(gh.getState('ready-at', env)),
+      logReady: host.logReady(workDir, d.fsx),
     };
     s = sensorState(launch, gh.getState('sensor-reason', env), found);
-    if (found.running) {
-      const end = await binary.jobEnd(pid, Math.min(FLUSH_WAIT_MS, left()), d.exec, d.fsx);
-      if (!end.signalled) gh.warning(`ARMO: the job-end signal failed (${end.detail}). The last events can be lost.`);
-      else if (end.exited) gh.info(`ARMO: sensor sent its last events and exited (${(end.waitedMs / 1000).toFixed(1)} s).`);
-      else gh.warning('ARMO: the sensor did not exit within 5 s of the job-end signal. The last events can be lost.');
-    }
-    if (!binary.cleanup(d.exec).key) gh.warning('ARMO: the key file could not be deleted.');
-  } else if (launch === 'starting') {
-    const socket = d.dockerSocket();
-    const api = d.api || (socket ? docker.connect(socket) : undefined);
-    let found = { exists: false };
-    if (api) {
-      const inspected = await sensor.inspectContainer(api, Math.min(3000, left()));
-      const status = inspected.exists ? await sensor.readStatus(api, Math.min(2000, left())) : undefined;
-      found = Object.assign({}, inspected, {
-        status: status && !status.absent ? status : undefined,
-        wasReady: Boolean(gh.getState('ready-at', env)),
-      });
-    }
-    s = sensorState(launch, gh.getState('sensor-reason', env), found);
 
-    if (api && found.exists !== false) {
-      if (found.running) {
-        // Job end (design D7): SIGUSR1 = flush and exit with unit-ended.
-        const end = await sensor.jobEnd(api, Math.min(FLUSH_WAIT_MS, left()));
-        if (!end.signalled) gh.warning(`ARMO: the job-end signal failed (${end.detail}). The last events can be lost.`);
-        else if (end.exited) gh.info(`ARMO: sensor sent its last events and exited (${(end.waitedMs / 1000).toFixed(1)} s).`);
-        else gh.warning('ARMO: the sensor did not exit within 5 s of the job-end signal. The last events can be lost.');
+    // Job end on the host: SIGUSR1, wait for the flush, stop, delete the key.
+    if (gh.getState('unit-started', env) === 'true') {
+      const delivery = gh.getState('delivery', env);
+      let runner;
+      if (delivery === 'launcher') {
+        const socket = d.dockerSocket();
+        const api = d.api || (socket ? docker.connect(socket) : undefined);
+        if (api) {
+          runner = host.launcherRunner(api, {
+            image: gh.getState('job-image', env),
+            hostDir: gh.getState('host-dir', env),
+            workDir,
+            arch: identity.normaliseArch(env.RUNNER_ARCH, process.arch),
+            now: d.now,
+          });
+        }
+      } else {
+        runner = host.sudoRunner(d.exec);
       }
-      // Delete the container and the key file (design D8).
-      const cleaned = await sensor.cleanup(api, Math.min(2000, left()));
-      // Warn only when the main step got as far as creating the container.
-      if (!cleaned.key && gh.getState('container-created', env) === 'true') gh.warning('ARMO: the key file could not be deleted.');
+      const hostDir = gh.getState('host-dir', env) || workDir;
+      if (runner) {
+        const endPath = host.writeScript(workDir, 'end.sh', host.endScript(hostDir, FLUSH_WAIT_SEC));
+        const ran = await runner.runScript(endPath, Math.min((FLUSH_WAIT_SEC + 5) * 1000, left()));
+        const end = host.readEndResult(workDir, d.fsx);
+        if (!ran.ok) gh.warning(`ARMO: the job-end step failed (${ran.detail}). The last events can be lost, and the key file may remain until the runner is discarded.`);
+        else if (end && end.exited) gh.info(`ARMO: sensor sent its last events and exited (${(end.waitedMs / 1000).toFixed(1)} s).`);
+        else if (end) gh.warning('ARMO: the sensor did not exit within 5 s of the job-end signal. The last events can be lost.');
+      } else {
+        gh.warning('ARMO: the Docker socket is gone; the job-end signal was not sent.');
+      }
     }
   }
 
   const text = summaryFor(s);
   if (text) {
     gh.addSummary(text, env);
-    gh.warning(text.replace(/^### ARMO sensor\n\n:warning: /, '').trim());
+    gh.warning(text.replace(/^### ARMO protection\n\n/, '').replace(/:warning: /g, '').replace(/\n+/g, ' ').trim());
   }
 
   const customerGuid = gh.getInput('account-id', env);
@@ -146,7 +142,7 @@ async function runPost(deps) {
     now: ctx.nowIso(),
     entry: report.reportEntry({ unitId, reportedAt: ctx.nowIso(), action, sensor: s, ci }),
   });
-  // The report keeps at least 3 s even when Docker was slow.
+  // The report keeps at least 3 s even when the job end was slow.
   const sendMs = Math.max(3000, Math.min(report.TOTAL_TIME_LIMIT_MS, deadlineAt - d.now()));
   const res = await report.send({ receiverUrl, customerGuid, accessKey, message: msg, fetchImpl: d.fetchImpl, timeLimitMs: sendMs });
   if (res.ok) gh.info(`ARMO: job end report sent (sensor ${s.state}).`);
@@ -158,7 +154,7 @@ module.exports = { runPost, sensorState, summaryFor };
 
 if (require.main === module) {
   setTimeout(() => {
-    process.stdout.write('::warning title=ARMO sensor::The ARMO job end report reached its time limit.\n');
+    process.stdout.write('::warning title=ARMO protection::The ARMO job end report reached its time limit.\n');
     process.exit(0);
   }, POST_LIMIT_MS).unref();
   runPost()

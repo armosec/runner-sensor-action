@@ -3,6 +3,18 @@
 // sensor's state, sends one report entry and writes a warning into the job
 // summary when the sensor did not run for the whole job. Fail open.
 
+// Installed before any require, so a load error or a stray exception also
+// ends with exit code 0.
+if (require.main === module) {
+  const failOpen = (err) => {
+    const why = String((err && err.message) || err).replace(/[\r\n%]+/g, ' ').slice(0, 300);
+    process.stdout.write(`::warning title=ARMO sensor::The ARMO job end report failed open: ${why}.\n`);
+    process.exitCode = 0;
+  };
+  process.on('uncaughtException', failOpen);
+  process.on('unhandledRejection', failOpen);
+}
+
 const gh = require('./gh');
 const identity = require('./identity');
 const report = require('./report');
@@ -28,7 +40,8 @@ function summaryFor(s, launch) {
   if (s.state === 'never-started') {
     return `### ARMO sensor\n\n:warning: The sensor did not start (\`${s.reason}\`). This job was not monitored. The job result is not changed.\n`;
   }
-  return `### ARMO sensor\n\n:warning: The sensor stopped before the job ended (exit code ${s.exitCode}). Monitoring stopped early. The job result is not changed.\n`;
+  const code = s.exitCode === undefined ? '' : ` (exit code ${s.exitCode})`;
+  return `### ARMO sensor\n\n:warning: The sensor stopped before the job ended${code}. Monitoring stopped early. The job result is not changed.\n`;
 }
 
 async function runPost(deps) {
@@ -39,7 +52,6 @@ async function runPost(deps) {
   const launch = gh.getState('launch', env);
   const inspected = launch === 'starting' ? sensor.inspectContainer(d.run) : { exists: false };
   const s = sensorState(launch, gh.getState('sensor-reason', env), inspected);
-  gh.setOutput('sensor-state', s.state, env);
   if (inspected.exists && inspected.restarts > 0) {
     gh.warning(`The ARMO sensor restarted ${inspected.restarts} time(s) during the job.`);
   }

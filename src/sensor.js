@@ -39,10 +39,12 @@ function dockerAvailable(run) {
 }
 
 // Loads the image from a local archive (test builds) or pulls it by reference.
-// Returns { ok, image, sensorRef } or { ok: false, reason, detail }.
+// The archive wins when both are given. Returns { ok, image, sensorRef } or
+// { ok: false, reason, detail }.
 function prepareImage({ image, archive, timeoutMs }, run) {
   const exec = run || defaultRun;
-  let ref = image;
+  let ref;
+  let digest;
   if (archive) {
     const r = exec(['load', '--input', archive], { timeoutMs });
     if (r.status !== 0) {
@@ -56,21 +58,24 @@ function prepareImage({ image, archive, timeoutMs }, run) {
     if (r.status !== 0) {
       return { ok: false, reason: 'image-pull-failed', detail: r.timedOut ? 'docker pull timed out' : firstLine(r.stderr) };
     }
+    ref = image;
+    if (image.includes('@sha256:')) digest = image.slice(image.indexOf('@') + 1);
   } else {
     return { ok: false, reason: 'image-pull-failed', detail: 'no sensor image or image archive was given' };
   }
   const inspect = exec(['image', 'inspect', '--format', '{{.Id}}', ref], { timeoutMs: 15000 });
   const id = inspect.status === 0 ? inspect.stdout.trim() : undefined;
-  const digest = (image && image.includes('@sha256:')) ? image.slice(image.indexOf('@') + 1) : undefined;
   return { ok: true, image: ref, sensorRef: digest || id };
 }
 
 // The documented flags of the host agent image
 // (private-node-agent docs/features/host-agent-container-image.md), as used in
-// the rehearsal. Values pass by name (-e NAME), so no value is on the command line.
-function runArgs(image, envNames) {
+// the rehearsal, with one change: no restart policy. One agent run serves one
+// job, and a restart would hide a crash (Docker reports a restarting container
+// as running). Values pass by name (-e NAME), so no value is on the command line.
+function runArgs(image, envNames, socketPath) {
   const args = [
-    'run', '--detach', '--name', CONTAINER, '--restart', 'unless-stopped',
+    'run', '--detach', '--name', CONTAINER,
     '--read-only', '--privileged', '--pid=host', '--network=host', '--stop-timeout=30',
     '--mount', 'type=bind,src=/,dst=/host,readonly',
     '--mount', 'type=bind,src=/proc,dst=/proc,readonly,bind-recursive=readonly,bind-propagation=rprivate',
@@ -78,7 +83,7 @@ function runArgs(image, envNames) {
     '--mount', 'type=bind,src=/sys/fs/bpf,dst=/sys/fs/bpf,bind-propagation=rprivate',
     '--mount', 'type=bind,src=/sys/kernel/debug,dst=/sys/kernel/debug,bind-propagation=rprivate',
     '--mount', 'type=bind,src=/sys/kernel/tracing,dst=/sys/kernel/tracing,bind-propagation=rprivate',
-    '--mount', 'type=bind,src=/var/run/docker.sock,dst=/run/docker.sock,readonly',
+    '--mount', `type=bind,src=${socketPath || '/var/run/docker.sock'},dst=/run/docker.sock,readonly`,
     '--mount', `type=volume,src=${STATE_VOLUME},dst=/var/lib/host-agent`,
     '--tmpfs', '/tmp:rw,nosuid,nodev,mode=1777',
   ];
@@ -87,20 +92,21 @@ function runArgs(image, envNames) {
   return args;
 }
 
-function startContainer(image, containerEnv, run) {
+function startContainer(image, containerEnv, run, socketPath) {
   const names = Object.keys(containerEnv).filter((k) => containerEnv[k] !== undefined && containerEnv[k] !== '');
   const env = Object.assign({}, process.env);
   for (const k of names) env[k] = String(containerEnv[k]);
-  const r = (run || defaultRun)(runArgs(image, names), { timeoutMs: 60000, env });
+  const r = (run || defaultRun)(runArgs(image, names, socketPath), { timeoutMs: 60000, env });
   if (r.status === 0) return { ok: true, containerId: r.stdout.trim().slice(0, 12) };
   return { ok: false, reason: 'unknown', detail: r.timedOut ? 'docker run timed out' : firstLine(r.stderr) };
 }
 
 // Returns { exists, running, exitCode, restarts, startedAt, finishedAt }.
-function inspectContainer(run) {
+// A restarting container is not running: it crashed at least once.
+function inspectContainer(run, timeoutMs) {
   const r = (run || defaultRun)(
     ['inspect', '--format', '{{json .State}}|{{.RestartCount}}', CONTAINER],
-    { timeoutMs: 15000 },
+    { timeoutMs: timeoutMs || 15000 },
   );
   if (r.status !== 0) return { exists: false };
   const [stateJson, restarts] = r.stdout.trim().split('|');
@@ -108,37 +114,42 @@ function inspectContainer(run) {
     const s = JSON.parse(stateJson);
     return {
       exists: true,
-      running: Boolean(s.Running),
+      running: Boolean(s.Running) && !s.Restarting,
       exitCode: typeof s.ExitCode === 'number' ? s.ExitCode : undefined,
       restarts: Number(restarts) || 0,
       startedAt: s.StartedAt,
       finishedAt: s.FinishedAt,
     };
   } catch (err) {
-    return { exists: true, running: false, parseError: true };
+    return { exists: true, running: false };
   }
 }
 
-function logsContain(pattern, run) {
-  const r = (run || defaultRun)(['logs', CONTAINER], { timeoutMs: 15000 });
+function logsContain(pattern, run, timeoutMs) {
+  const r = (run || defaultRun)(['logs', '--tail', '5000', CONTAINER], { timeoutMs });
   return r.status === 0 && (r.stdout + r.stderr).includes(pattern);
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // Waits until the agent is ready, the container stops, or the time limit ends.
-// Returns { ready, reason?, exitCode?, waitedMs }.
+// Each Docker call gets only the time that is left. Returns
+// { ready, reason?, exitCode?, waitedMs }.
 async function waitReady({ timeoutMs, pattern, pollMs }, run, nowFn) {
   const now = nowFn || Date.now;
   const start = now();
+  const deadline = start + timeoutMs;
   const poll = pollMs || 2000;
+  const left = () => Math.max(1000, deadline - now());
   for (;;) {
-    const st = inspectContainer(run);
-    if (!st.exists) return { ready: false, reason: 'sensor-exited', waitedMs: now() - start };
-    if (!st.running) return { ready: false, reason: 'sensor-exited', exitCode: st.exitCode, waitedMs: now() - start };
-    if (logsContain(pattern || DEFAULT_READY_PATTERN, run)) return { ready: true, waitedMs: now() - start };
-    if (now() - start >= timeoutMs) return { ready: false, reason: 'start-timeout', waitedMs: now() - start };
-    await sleep(poll);
+    const st = inspectContainer(run, left());
+    if (!st.exists || !st.running) {
+      return { ready: false, reason: 'sensor-exited', exitCode: st.exitCode, waitedMs: now() - start };
+    }
+    if (now() >= deadline) return { ready: false, reason: 'start-timeout', waitedMs: now() - start };
+    if (logsContain(pattern || DEFAULT_READY_PATTERN, run, left())) return { ready: true, waitedMs: now() - start };
+    if (now() >= deadline) return { ready: false, reason: 'start-timeout', waitedMs: now() - start };
+    await sleep(Math.min(poll, Math.max(0, deadline - now())));
   }
 }
 

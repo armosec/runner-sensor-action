@@ -47,7 +47,11 @@ receiver URL from service discovery of `api-url` (`discoverReceiver` in `src/rep
 entry has the key fields only (`keyOnly`).
 
 Delivery (`send` in `src/report.js`): one try and one retry inside 10 seconds. HTTP 401, 402 and
-403 stop all sending for the job.
+403 stop all sending for the job. The API and the receiver must be `https`, because the key is in
+a header. Logs show only error codes, never a raw fetch message (`errorCode`).
+
+Fail open: `src/main.js` and `src/post.js` install `uncaughtException` and `unhandledRejection`
+handlers before any `require`, and always end with exit code 0.
 
 ## Start or skip
 
@@ -65,7 +69,9 @@ Delivery (`send` in `src/report.js`): one try and one retry inside 10 seconds. H
 
 `startContainer` in `src/sensor.js` runs the host agent image with the documented flags of the
 host agent container image (privileged, host PID, host network, read-only root), container name
-`armo-sensor`. The image comes from `sensor-image` (pinned by digest) or from
+`armo-sensor`, with no restart policy: one agent run serves one job, and a restarting container
+would hide a crash. The action uses one sensor per job; a second use of the action in the same
+job fails to start (name in use) and fails open. The image comes from `sensor-image` (pinned by digest) or from
 `sensor-image-archive` (a `docker save` archive, for test builds).
 
 Values pass to the container by name (`-e NAME`), so no value is on the command line. The

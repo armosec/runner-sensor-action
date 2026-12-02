@@ -55,17 +55,42 @@ function reportEntry({ unitId, reportedAt, action, sensor, ci }) {
   };
 }
 
+class ReportError extends Error {}
+
+// A short, safe description of an error. Raw fetch messages can hold the URL
+// with the account ID, so only codes are logged.
+function errorCode(err) {
+  if (err instanceof ReportError) return err.message;
+  if (err && err.name === 'TimeoutError') return 'timeout';
+  if (err && err.cause && err.cause.code) return String(err.cause.code);
+  return (err && err.name) || 'error';
+}
+
+function discardBody(res) {
+  try {
+    if (res && res.body && typeof res.body.cancel === 'function') res.body.cancel().catch(() => {});
+  } catch (err) {
+    // nothing to release
+  }
+}
+
 // Finds the report receiver from service discovery of the API host, the same
-// way the agents do. apiUrl is a host name ("api.armosec.io") or a URL.
+// way the agents do. apiUrl is a host name ("api.armosec.io") or an https URL.
+// The key travels only over https.
 async function discoverReceiver(apiUrl, fetchImpl, timeoutMs) {
-  const base = /^https?:\/\//.test(apiUrl) ? apiUrl : `https://${apiUrl}`;
+  const base = /^[a-z]+:\/\//i.test(apiUrl) ? apiUrl : `https://${apiUrl}`;
+  if (!/^https:\/\//i.test(base)) throw new ReportError('api-url is not https');
   const res = await fetchImpl(`${base.replace(/\/+$/, '')}/api/v1/servicediscovery`, {
     signal: AbortSignal.timeout(timeoutMs),
   });
-  if (!res.ok) throw new Error(`service discovery returned HTTP ${res.status}`);
+  if (!res.ok) {
+    discardBody(res);
+    throw new ReportError(`service discovery returned HTTP ${res.status}`);
+  }
   const body = await res.json();
   const url = body && body.response && body.response['event-receiver-http'];
-  if (!url) throw new Error('service discovery has no event-receiver-http');
+  if (!url) throw new ReportError('service discovery has no event-receiver-http');
+  if (!/^https:\/\//i.test(url)) throw new ReportError('the report receiver is not https');
   return url.replace(/\/+$/, '');
 }
 
@@ -88,14 +113,15 @@ async function send({ receiverUrl, customerGuid, accessKey, message, fetchImpl, 
         body,
         signal: AbortSignal.timeout(left),
       });
+      discardBody(res);
       if (res.ok) return { ok: true, status: res.status, stop: false };
       last = { ok: false, status: res.status, stop: STOP_STATUSES.has(res.status), error: `HTTP ${res.status}` };
       if (last.stop) return last;
     } catch (err) {
-      last = { ok: false, status: 0, stop: false, error: err && err.name === 'TimeoutError' ? 'timeout' : String(err && err.message) };
+      last = { ok: false, status: 0, stop: false, error: errorCode(err) };
     }
   }
   return last;
 }
 
-module.exports = { envelope, launchEntry, reportEntry, discoverReceiver, send, ENDPOINT, TOTAL_TIME_LIMIT_MS };
+module.exports = { envelope, launchEntry, reportEntry, discoverReceiver, send, errorCode, ENDPOINT, TOTAL_TIME_LIMIT_MS };

@@ -7,7 +7,7 @@ const { runMain } = require('../src/main');
 const { runPost } = require('../src/post');
 const { jobEnv, readKv, postEnv, fakeFetch, fakeDocker, healthyDocker } = require('./helpers');
 
-const hostedVm = { facts: { platform: 'linux' }, hasDockerSocket: () => true, inContainer: () => false, randomHex: '0123456789abcdef' };
+const hostedVm = { facts: { platform: 'linux' }, dockerSocket: () => '/var/run/docker.sock', inContainer: () => false, randomHex: '0123456789abcdef' };
 
 function deps(env, fetchImpl, run, extra) {
   return Object.assign({ env, fetchImpl, run }, hostedVm, extra || {});
@@ -109,7 +109,7 @@ test('ubuntu-slim shape (container, no Docker socket): skipped-unsupported', asy
   const env = jobEnv();
   const f = fakeFetch([200]);
   const run = healthyDocker();
-  const r = await runMain(deps(env, f, run, { hasDockerSocket: () => false, inContainer: () => true }));
+  const r = await runMain(deps(env, f, run, { dockerSocket: () => '', inContainer: () => true }));
   assert.equal(r.launch, 'skipped-unsupported');
   assert.equal(run.calls.length, 0);
 });
@@ -138,6 +138,51 @@ test('image pull failure is reported as image-pull-failed', async () => {
   const run = healthyDocker({ pull: { status: 1, stderr: 'unauthorized\n' } });
   const r = await runMain(deps(env, f, run));
   assert.equal(r.reason, 'image-pull-failed');
+});
+
+test('a crash-looping sensor is reported as exited, not running', async () => {
+  const env = jobEnv({ 'INPUT_SENSOR-IMAGE-ARCHIVE': '/tmp/a.tar.gz' });
+  const f = fakeFetch([200]);
+  await runMain(deps(env, f, healthyDocker()));
+  const looping = healthyDocker({ inspect: { stdout: '{"Running":true,"Restarting":true,"ExitCode":1}|3\n' } });
+  await runPost({ env: postEnv(env), fetchImpl: f, run: looping });
+  assert.equal(f.posts()[1].body.entries[0].sensor.state, 'exited');
+});
+
+test('no sensor image set: never-started before any Docker call', async () => {
+  const env = jobEnv();
+  const f = fakeFetch([200]);
+  const run = healthyDocker();
+  const r = await runMain(deps(env, f, run));
+  assert.equal(r.reason, 'image-pull-failed');
+  assert.equal(run.calls.length, 0);
+});
+
+test('archive and image both set: the archive runs and no pin warning names the image', async () => {
+  const env = jobEnv({ 'INPUT_SENSOR-IMAGE-ARCHIVE': '/tmp/a.tar.gz', 'INPUT_SENSOR-IMAGE': 'quay.example.com/sensor@sha256:' + '2'.repeat(64) });
+  const run = healthyDocker();
+  await runMain(deps(env, fakeFetch([200]), run));
+  const dockerRun = run.calls.find((c) => c.args[0] === 'run');
+  assert.equal(dockerRun.args[dockerRun.args.length - 1], 'host-agent:test');
+  assert.match(dockerRun.env.ARMO_SENSOR_REF, /^sha256:1{64}$/);
+});
+
+test('startTimeout clamps to 1..300 seconds', () => {
+  const { startTimeout } = require('../src/main');
+  assert.equal(startTimeout(''), 60);
+  assert.equal(startTimeout('abc'), 60);
+  assert.equal(startTimeout('6000'), 300);
+  assert.equal(startTimeout('-5'), 1);
+  assert.equal(startTimeout('45'), 45);
+});
+
+test('the main and post entry points exit 0 in an empty environment', () => {
+  const { spawnSync } = require('node:child_process');
+  const path = require('node:path');
+  for (const file of ['main.js', 'post.js']) {
+    const r = spawnSync(process.execPath, [path.join(__dirname, '..', 'src', file)], { env: { PATH: process.env.PATH }, encoding: 'utf8', timeout: 20000 });
+    assert.equal(r.status, 0, `${file}: ${r.stderr}`);
+  }
 });
 
 test('post step without a main step does nothing', async () => {

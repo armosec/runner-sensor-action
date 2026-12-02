@@ -71,6 +71,17 @@ test('waitReady stops at the time limit', async () => {
   assert.deepEqual([r.ready, r.reason], [false, 'start-timeout']);
 });
 
+test('runArgs has no restart policy and binds the given socket', () => {
+  const args = sensor.runArgs('img:1', [], '/run/docker.sock');
+  assert.ok(!args.includes('--restart'));
+  assert.ok(args.includes('type=bind,src=/run/docker.sock,dst=/run/docker.sock,readonly'));
+});
+
+test('inspectContainer: a restarting container is not running', () => {
+  const r = sensor.inspectContainer(healthyDocker({ inspect: { stdout: '{"Running":true,"Restarting":true,"ExitCode":1}|3\n' } }));
+  assert.deepEqual([r.running, r.exitCode, r.restarts], [false, 1, 3]);
+});
+
 test('inspectContainer reads restarts', () => {
   const r = sensor.inspectContainer(healthyDocker({ inspect: { stdout: '{"Running":true}|2\n' } }));
   assert.deepEqual([r.exists, r.running, r.restarts], [true, true, 2]);

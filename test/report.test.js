@@ -12,6 +12,20 @@ test('discoverReceiver reads event-receiver-http', async () => {
   assert.equal(f.calls[0].url, 'https://api.example.com/api/v1/servicediscovery');
 });
 
+test('discoverReceiver refuses plain http', async () => {
+  await assert.rejects(report.discoverReceiver('http://api.example.com', fakeFetch(), 1000), /not https/);
+  const httpReceiver = async () => ({ ok: true, status: 200, json: async () => ({ response: { 'event-receiver-http': 'http://report.example.com' } }) });
+  await assert.rejects(report.discoverReceiver('api.example.com', httpReceiver, 1000), /not https/);
+});
+
+test('errorCode never returns the raw message of a fetch error', () => {
+  const err = new TypeError('Failed to parse URL from https://report.example.com/x?customerGUID=secret');
+  assert.equal(report.errorCode(err), 'TypeError');
+  const net = new TypeError('fetch failed');
+  net.cause = { code: 'ENOTFOUND' };
+  assert.equal(report.errorCode(net), 'ENOTFOUND');
+});
+
 test('send posts to the monitored units endpoint with the key in a header', async () => {
   const f = fakeFetch([200]);
   const res = await report.send(Object.assign({ fetchImpl: f }, base));

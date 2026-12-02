@@ -3,6 +3,18 @@
 // sensor. Fail open: every path ends with exit code 0 and, on a problem, a
 // warning. The job never fails because of this step.
 
+// Installed before any require, so a load error or a stray exception also
+// ends with exit code 0.
+if (require.main === module) {
+  const failOpen = (err) => {
+    const why = String((err && err.message) || err).replace(/[\r\n%]+/g, ' ').slice(0, 300);
+    process.stdout.write(`::warning title=ARMO sensor::The ARMO sensor step failed open: ${why}. The job continues.\n`);
+    process.exitCode = 0;
+  };
+  process.on('uncaughtException', failOpen);
+  process.on('unhandledRejection', failOpen);
+}
+
 const fs = require('node:fs');
 const gh = require('./gh');
 const identity = require('./identity');
@@ -12,8 +24,19 @@ const ctx = require('./context');
 
 const DISCOVERY_TIMEOUT_MS = 5000;
 
-function hasDockerSocket() {
-  return fs.existsSync('/var/run/docker.sock') || fs.existsSync('/run/docker.sock');
+// Returns the path of the Docker socket, or '' when there is none.
+function dockerSocket() {
+  for (const p of ['/var/run/docker.sock', '/run/docker.sock']) {
+    if (fs.existsSync(p)) return p;
+  }
+  return '';
+}
+
+// 1 to 300 seconds. A typo must not hold the first step for an hour.
+function startTimeout(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || value === '') return 60;
+  return Math.min(300, Math.max(1, n));
 }
 
 function inContainer() {
@@ -28,7 +51,7 @@ async function runMain(deps) {
       fetchImpl: globalThis.fetch,
       run: undefined,
       facts: undefined,
-      hasDockerSocket,
+      dockerSocket,
       inContainer,
       randomHex: undefined,
     },
@@ -44,7 +67,7 @@ async function runMain(deps) {
   const apiUrl = gh.getInput('api-url', env) || 'api.armosec.io';
   const enabled = gh.getBooleanInput('enabled', true, env);
   const waitForReady = gh.getBooleanInput('wait-for-ready', true, env);
-  const startTimeoutSec = Number(gh.getInput('start-timeout-seconds', env)) || 60;
+  const startTimeoutSec = startTimeout(gh.getInput('start-timeout-seconds', env));
   const image = gh.getInput('sensor-image', env);
   const archive = gh.getInput('sensor-image-archive', env);
   const ci = identity.readCiIdentity(env, gh.getInput('check-run-id', env));
@@ -63,7 +86,7 @@ async function runMain(deps) {
     const det = identity.detectRunner(env, d.facts);
     if (!det.supported) {
       skip = { reason: 'skipped-unsupported', detail: det.detail };
-    } else if (!d.hasDockerSocket() && d.inContainer()) {
+    } else if (!d.dockerSocket() && d.inContainer()) {
       // ubuntu-slim: the job runs in a container with no Docker socket.
       skip = { reason: 'skipped-unsupported', detail: 'the job runs in a container with no Docker socket (for example ubuntu-slim)' };
     }
@@ -77,7 +100,7 @@ async function runMain(deps) {
       receiverUrl = await report.discoverReceiver(apiUrl, d.fetchImpl, DISCOVERY_TIMEOUT_MS);
       gh.saveState('receiver-url', receiverUrl, env);
     } catch (err) {
-      gh.warning(`Cannot find the ARMO report receiver (${err.message}). ARMO will show this job as not reported.`);
+      gh.warning(`Cannot find the ARMO report receiver (${report.errorCode(err)}). ARMO will show this job as not reported.`);
     }
   } else {
     gh.notice('No ARMO credential (account-id and access-key). A pull request from a fork gets no secrets. The sensor does not run and nothing is reported.');
@@ -144,9 +167,13 @@ async function runMain(deps) {
     return { launch: 'starting', started: false, reason };
   };
 
+  if (!image && !archive) {
+    return fail('image-pull-failed', 'no sensor image is set (input sensor-image)');
+  }
   const docker = sensor.dockerAvailable(d.run);
   if (!docker.ok) {
-    // The sudo binary fallback (plan section 19) waits for the agent spike.
+    // The sudo binary fallback (plan section 19) waits for a binary package
+    // of the sensor artifact.
     return fail('docker-missing', docker.detail);
   }
   gh.saveState('delivery-mode', 'image', env);
@@ -154,7 +181,7 @@ async function runMain(deps) {
   const prepared = sensor.prepareImage({ image, archive, timeoutMs: 180000 }, d.run);
   if (!prepared.ok) return fail(prepared.reason, prepared.detail);
   gh.saveState('sensor-ref', prepared.sensorRef || '', env);
-  if (image && !image.includes('@sha256:')) {
+  if (!archive && !image.includes('@sha256:')) {
     gh.warning('sensor-image is not pinned by digest. Pin it as <image>@sha256:<digest>.');
   }
 
@@ -178,7 +205,7 @@ async function runMain(deps) {
   ]) {
     containerEnv[name] = env[name];
   }
-  const started = sensor.startContainer(prepared.image, containerEnv, d.run);
+  const started = sensor.startContainer(prepared.image, containerEnv, d.run, d.dockerSocket());
   if (!started.ok) return fail(started.reason, started.detail);
   gh.info(`ARMO: sensor container ${started.containerId} started.`);
 
@@ -199,11 +226,12 @@ async function runMain(deps) {
   }
   gh.saveState('sensor-reason', 'sensor-exited', env);
   gh.setOutput('sensor-state', 'exited', env);
-  gh.warning(`The ARMO sensor exited during start-up (exit code ${ready.exitCode}). The job continues without monitoring.`);
+  const code = ready.exitCode === undefined ? '' : ` (exit code ${ready.exitCode})`;
+  gh.warning(`The ARMO sensor exited during start-up${code}. The job continues without monitoring.`);
   return { launch: 'starting', started: false, reason: 'sensor-exited' };
 }
 
-module.exports = { runMain };
+module.exports = { runMain, startTimeout };
 
 if (require.main === module) {
   runMain()

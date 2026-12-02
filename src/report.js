@@ -111,6 +111,8 @@ async function send({ receiverUrl, customerGuid, accessKey, message, fetchImpl, 
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-API-KEY': accessKey },
         body,
+        // A redirect could send the key header to a plain http URL.
+        redirect: 'error',
         signal: AbortSignal.timeout(left),
       });
       discardBody(res);

@@ -21,7 +21,7 @@ function nowIso() {
 
 // The agent wants a host name in API_URL (rehearsal: api-dev.armosec.io).
 function apiHost(apiUrl) {
-  return String(apiUrl || '').replace(/^https?:\/\//, '').replace(/\/+$/, '');
+  return String(apiUrl || '').replace(/^https?:\/\//i, '').replace(/\/+$/, '');
 }
 
 module.exports = { actionInfo, nodeName, nowIso, apiHost };

@@ -82,6 +82,12 @@ test('inspectContainer: a restarting container is not running', () => {
   assert.deepEqual([r.running, r.exitCode, r.restarts], [false, 1, 3]);
 });
 
+test('waitReady: a slow docker inspect is not "exited"', async () => {
+  const run = healthyDocker({ inspect: { status: null, timedOut: true }, logs: { stdout: 'starting\n' } });
+  const r = await sensor.waitReady({ timeoutMs: 30, pollMs: 5 }, run);
+  assert.deepEqual([r.ready, r.reason], [false, 'start-timeout']);
+});
+
 test('inspectContainer reads restarts', () => {
   const r = sensor.inspectContainer(healthyDocker({ inspect: { stdout: '{"Running":true}|2\n' } }));
   assert.deepEqual([r.exists, r.running, r.restarts], [true, true, 2]);

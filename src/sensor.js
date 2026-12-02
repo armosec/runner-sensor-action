@@ -108,6 +108,7 @@ function inspectContainer(run, timeoutMs) {
     ['inspect', '--format', '{{json .State}}|{{.RestartCount}}', CONTAINER],
     { timeoutMs: timeoutMs || 15000 },
   );
+  if (r.timedOut) return { exists: undefined, timedOut: true };
   if (r.status !== 0) return { exists: false };
   const [stateJson, restarts] = r.stdout.trim().split('|');
   try {
@@ -140,9 +141,15 @@ async function waitReady({ timeoutMs, pattern, pollMs }, run, nowFn) {
   const start = now();
   const deadline = start + timeoutMs;
   const poll = pollMs || 2000;
-  const left = () => Math.max(1000, deadline - now());
+  const left = () => Math.max(5000, deadline - now());
   for (;;) {
     const st = inspectContainer(run, left());
+    if (st.timedOut) {
+      // Docker was slow, not the sensor: the state is unknown, so do not call it exited.
+      if (now() >= deadline) return { ready: false, reason: 'start-timeout', waitedMs: now() - start };
+      await sleep(Math.min(poll, Math.max(0, deadline - now())));
+      continue;
+    }
     if (!st.exists || !st.running) {
       return { ready: false, reason: 'sensor-exited', exitCode: st.exitCode, waitedMs: now() - start };
     }

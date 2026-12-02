@@ -34,6 +34,7 @@ test('send posts to the monitored units endpoint with the key in a header', asyn
   assert.equal(p.url, 'https://report.example.com/cloud/v1/monitoredUnits?customerGUID=acct');
   assert.equal(p.headers['X-API-KEY'], 'key');
   assert.deepEqual(p.body, { a: 1 });
+  assert.equal(f.calls.at(-1).opts.redirect, 'error');
 });
 
 test('send retries once after an error', async () => {

@@ -84,7 +84,9 @@ action reports `binary-download-failed`; the tests pass a package with the test-
 
 ## Liveness
 
-"Ready" needs the unit active and the agent ready (status file `ready`, or for an agent without
+The agent's `ready` waits for its detection rules, at most 5 s. When the status file says
+`rulesLoaded: false` (the limit fired), the step warns and the summary notes that detection may
+be incomplete for the first seconds. "Ready" needs the unit active and the agent ready (status file `ready`, or for an agent without
 runner mode its log line `started open tracing`). The post step reads the unit again: an active
 unit is `running`, a stopped one is `exited` with its exit status. `NRestarts` above 0 gives a
 warning and `sensor.restarts` and `sensor.lastRestartAt` in the report (additive fields), and a

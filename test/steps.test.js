@@ -76,6 +76,18 @@ test('the agent environment file: ARMO_* values, the key file path, no key unles
   assert.match(envText, /X_API_KEY="test-key-0001"/);
 });
 
+test('rules not loaded at ready (rulesLoaded false): warning and a summary note', async () => {
+  const env = pkgEnv();
+  const exec = fakeExec({ onScript: (p) => { if (p.endsWith('start.sh')) hostWrites(workDir(env), { ready: 'none', status: { state: 'ready', rulesLoaded: false } }); } });
+  const r = await runMain(deps(env, fakeFetch([200]), { exec }));
+  assert.equal(r.ready, true);
+  assert.match(fs.readFileSync(env.GITHUB_STEP_SUMMARY, 'utf8'), /rules arrived late/);
+  const env2 = pkgEnv();
+  const exec2 = fakeExec({ onScript: (p) => { if (p.endsWith('start.sh')) hostWrites(workDir(env2), { ready: 'none', status: { state: 'ready', rulesLoaded: true } }); } });
+  await runMain(deps(env2, fakeFetch([200]), { exec: exec2 }));
+  assert.ok(!fs.readFileSync(env2.GITHUB_STEP_SUMMARY, 'utf8').includes('late'));
+});
+
 test('a restart is reported: warning in main, restarts in the report and the summary', async () => {
   const env = pkgEnv();
   const f = fakeFetch([200]);

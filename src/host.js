@@ -456,7 +456,7 @@ async function waitReady(dir, { deadlineAt, pollMs }, fsx, nowFn) {
         return { ready: false, reason: status.error === 'probes-failed' ? 'probes-failed' : 'unknown', waitedMs: now() - start };
       }
       if (unit.active && ((status && status.state === 'ready') || (!status && logReady(dir, fsx)))) {
-        return { ready: true, restarts: unit.restarts, waitedMs: now() - start };
+        return { ready: true, restarts: unit.restarts, status, waitedMs: now() - start };
       }
     }
     if (now() >= deadlineAt) return { ready: false, reason: 'start-timeout', waitedMs: now() - start };

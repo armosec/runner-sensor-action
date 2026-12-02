@@ -289,7 +289,11 @@ async function runMain(deps) {
     mark('ready');
     gh.info(`ARMO: timing, seconds from the step start: start attempted reported ${phases.reported}, host access ${phases['host-access']}, package ${phases.package}, unit started ${phases.unit}, ready ${phases.ready}; start script ms: ${host.readStartTimes(workDir, d.fsx) || 'n/a'}.`);
     if (ready.restarts > 0) gh.warning(`ARMO: the sensor restarted ${ready.restarts} time(s) during start-up.`);
-    gh.addSummary(`### ARMO protection\n\nMonitored from ${at}.\n`, env);
+    // The agent waits up to 5 s for the host rules; false means it gave up
+    // and runs with the rules it has (it keeps fetching them).
+    const rulesLate = ready.status && ready.status.rulesLoaded === false;
+    if (rulesLate) gh.warning('ARMO: the sensor started before its detection rules arrived. Detection may be incomplete for the first seconds of the job.');
+    gh.addSummary(`### ARMO protection\n\nMonitored from ${at}.${rulesLate ? ' The detection rules arrived late: detection may be incomplete for the first seconds.' : ''}\n`, env);
     outcome(env, 'protected');
     return { launch: 'starting', started: true, ready: true };
   }

@@ -247,7 +247,9 @@ test('bad credential: launch 401, nothing starts, nothing more is sent', async (
   const exec = plainHost(env);
   const r = await runMain(deps(env, f, { exec }));
   assert.deepEqual(r, { launch: 'starting', started: false, reason: 'no-credential' });
-  assert.equal(exec.calls.length, 0);
+  // The preparation ran in parallel (sudo -n true), but the start script never ran.
+  assert.ok(!exec.calls.some((c) => String(c.args[2]).endsWith('start.sh')));
+  assert.ok(!fs.existsSync(path.join(workDir(env), 'key')));
   await runPost({ env: postEnv(env), fetchImpl: f, exec });
   assert.equal(f.posts().length, 1);
 });

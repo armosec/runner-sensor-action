@@ -150,16 +150,24 @@ async function runMain(deps) {
   const stopDownload = new AbortController();
   const download = pkg ? pkgmod.fetchAndUnpack(pkg, path.join(workDir, 'pkg'), d.fetchImpl, left(), stopDownload.signal) : undefined;
 
-  // 4. "Start attempted": before the sensor starts, also when it is skipped.
-  let receiverUrl;
-  try {
-    receiverUrl = await report.discoverReceiver(apiUrl, d.fetchImpl, Math.min(DISCOVERY_TIMEOUT_MS, left()));
-    gh.saveState('receiver-url', receiverUrl, env);
-  } catch (err) {
-    gh.warning(`Cannot find the ARMO report receiver (${report.errorCode(err)}). ARMO will show this job as not reported.`);
-  }
-  let credentialRejected = false;
-  if (receiverUrl) {
+  // Seconds from the step start at each phase, for the start-up measurement.
+  const phases = {};
+  const mark = (name) => {
+    phases[name] = ((d.now() - startedMs) / 1000).toFixed(1);
+  };
+
+  // 4. "Start attempted": sent now, in parallel with the host preparation;
+  // its answer is awaited before the sensor starts (a rejected credential
+  // stops the start). Also sent when the sensor is skipped.
+  const sendLaunch = async () => {
+    let receiverUrl;
+    try {
+      receiverUrl = await report.discoverReceiver(apiUrl, d.fetchImpl, Math.min(DISCOVERY_TIMEOUT_MS, left()));
+      gh.saveState('receiver-url', receiverUrl, env);
+    } catch (err) {
+      gh.warning(`Cannot find the ARMO report receiver (${report.errorCode(err)}). ARMO will show this job as not reported.`);
+    }
+    if (!receiverUrl) return { credentialRejected: false };
     const msg = report.envelope({
       actionVersion: action.version,
       stepStartedAt,
@@ -173,13 +181,16 @@ async function runMain(deps) {
     } else if (res.stop) {
       gh.warning(`ARMO rejected the credential (HTTP ${res.status}). Check the secrets behind account-id and access-key. The sensor does not start and nothing more is reported.`);
       gh.saveState('credential-rejected', 'true', env);
-      credentialRejected = true;
+      return { credentialRejected: true };
     } else {
       gh.warning(`ARMO: the start-attempted report failed (${res.error}). The sensor still starts.`);
     }
-  }
+    return { credentialRejected: false };
+  };
+  const launching = sendLaunch().catch(() => ({ credentialRejected: false }));
 
   if (skip) {
+    await launching;
     gh.saveState('launch', skip.reason, env);
     outcome(env, 'skipped');
     if (skip.reason === 'skipped-unsupported') gh.notice(`ARMO protection does not run on this runner: ${skip.detail}.`);
@@ -198,15 +209,10 @@ async function runMain(deps) {
     gh.addSummary(`### ARMO protection\n\n:warning: Not monitored: the sensor did not start (\`${reason}\`). The job result is not changed.\n`, env);
     return { launch: 'starting', started: false, reason };
   };
-  if (credentialRejected) return fail('no-credential', 'ARMO rejected the credential');
-  if (!pkg) return fail('binary-download-failed', `no sensor package is pinned for ${arch} in this action release`);
-
-  // Seconds from the step start at each phase, for the start-up measurement.
-  const phases = {};
-  const mark = (name) => {
-    phases[name] = ((d.now() - startedMs) / 1000).toFixed(1);
-  };
-  mark('reported');
+  if (!pkg) {
+    await launching;
+    return fail('binary-download-failed', `no sensor package is pinned for ${arch} in this action release`);
+  }
 
   // 5. How to reach the host: sudo on a plain job, the launcher in a container: job.
   if (jobInContainer) {
@@ -261,7 +267,16 @@ async function runMain(deps) {
   host.writeWorkFiles(workDir, { env: agentEnv, accessKey });
   const startPath = host.writeScript(workDir, 'start.sh', host.startScript(hostDir));
 
-  // 7. Wait for the package, then start the unit on the host.
+  // 7. Wait for the "start attempted" answer: a rejected credential stops here.
+  const launched = await launching;
+  mark('reported');
+  if (launched.credentialRejected) {
+    fs.rmSync(path.join(workDir, 'key'), { force: true });
+    fs.rmSync(path.join(workDir, 'agent.env'), { force: true });
+    return fail('no-credential', 'ARMO rejected the credential');
+  }
+
+  // 8. Wait for the package, then start the unit on the host.
   const got = await download;
   if (!got.ok) {
     fs.rmSync(path.join(workDir, 'key'), { force: true });
@@ -280,7 +295,7 @@ async function runMain(deps) {
   gh.saveState('unit-started', 'true', env);
   gh.info(`ARMO: sensor unit started (${runner.kind}); package ready after ${(got.ms / 1000).toFixed(1)} s.`);
 
-  // 8. Ready and alive, inside the deadline.
+  // 9. Ready and alive, inside the deadline.
   const ready = await host.waitReady(workDir, { deadlineAt }, d.fsx, d.now);
   if (ready.ready) {
     const at = new Date(d.now()).toISOString();

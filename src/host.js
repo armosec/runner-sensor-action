@@ -206,28 +206,51 @@ function launcherBody(image, hostScript, arch, useHostNsenter) {
 async function runLauncher(api, body, end, now) {
   const clock = now || Date.now;
   const left = () => Math.max(1000, end - clock());
+  // Milliseconds per Docker call, for the start-up measurement.
+  const times = {};
+  let mark = clock();
+  const lap = (name) => {
+    const t = clock();
+    times[name] = t - mark;
+    mark = t;
+  };
+  const done = (r) => Object.assign(r, { times });
   await api.request('DELETE', `/containers/${LAUNCHER}?force=1`, { timeoutMs: left() }).catch(() => {});
+  lap('delete');
   let created;
   try {
     created = await api.request('POST', `/containers/create?name=${LAUNCHER}`, { json: body, timeoutMs: left() });
   } catch (err) {
-    return { ok: false, ran: false, detail: (err && err.code) || 'launcher error' };
+    return done({ ok: false, ran: false, detail: (err && err.code) || 'launcher error' });
   }
-  if (created.status !== 201) return { ok: false, ran: false, detail: `create: ${apiError(created)}` };
+  lap('create');
+  if (created.status !== 201) return done({ ok: false, ran: false, detail: `create: ${apiError(created)}` });
   try {
     const started = await api.request('POST', `/containers/${LAUNCHER}/start`, { timeoutMs: left() });
-    if (started.status !== 204) return { ok: false, ran: false, detail: `start: ${apiError(started)}` };
+    lap('start');
+    if (started.status !== 204) return done({ ok: false, ran: false, detail: `start: ${apiError(started)}` });
     const waited = await api.request('POST', `/containers/${LAUNCHER}/wait`, { timeoutMs: left() });
+    lap('wait');
     const code = waited.status === 200 ? JSON.parse(waited.body.toString('utf8')).StatusCode : -1;
-    if (code === 0) return { ok: true };
+    if (code === 0) return done({ ok: true });
     const logs = await api.request('GET', `/containers/${LAUNCHER}/logs?stdout=1&stderr=1&tail=5`, { timeoutMs: left() }).catch(() => undefined);
     const text = logs && logs.status === 200 ? logs.body.toString('utf8').replace(/[^\x20-\x7e\n]/g, '') : '';
-    return { ok: false, ran: code !== 126 && code !== 127, detail: `exit ${code}${text ? `: ${lastLine(text)}` : ''}` };
+    return done({ ok: false, ran: code !== 126 && code !== 127, detail: `exit ${code}${text ? `: ${lastLine(text)}` : ''}` });
   } catch (err) {
-    return { ok: false, ran: true, detail: (err && err.code) || 'launcher error' };
+    return done({ ok: false, ran: true, detail: (err && err.code) || 'launcher error' });
   } finally {
     await api.request('DELETE', `/containers/${LAUNCHER}?force=1`, { timeoutMs: 5000 }).catch(() => {});
+    lap('cleanup');
   }
+}
+
+// "host-nsenter 2.1 s (delete 0.0, create 0.3, start 0.4, wait 1.3, cleanup 0.1)".
+function describeAttempt(a) {
+  const t = a.times || {};
+  const s = (ms) => (ms === undefined ? '-' : (ms / 1000).toFixed(1));
+  const total = Object.values(t).reduce((x, y) => x + y, 0);
+  return `${a.way} ${s(total)} s ${a.ok ? 'ok' : `failed (${a.detail})`} ` +
+    `(delete ${s(t.delete)}, create ${s(t.create)}, start ${s(t.start)}, wait ${s(t.wait)}, cleanup ${s(t.cleanup)})`;
 }
 
 function launcherRunner(api, { image, hostDir, workDir, arch, now }) {
@@ -244,10 +267,13 @@ function launcherRunner(api, { image, hostDir, workDir, arch, now }) {
     async runScript(scriptPath, timeoutMs) {
       const end = (now || Date.now)() + timeoutMs;
       const hostScript = hostDir + scriptPath.slice(workDir.length);
-      const first = await runLauncher(api, launcherBody(image, hostScript, arch, true), end, now);
-      if (first.ok || first.ran) return first;
-      const second = await runLauncher(api, launcherBody(image, hostScript, arch, false), end, now);
-      return second.ok ? second : { ok: false, detail: `${first.detail}; with the image's nsenter: ${second.detail}` };
+      const first = Object.assign(await runLauncher(api, launcherBody(image, hostScript, arch, true), end, now), { way: 'host-nsenter' });
+      if (first.ok || first.ran) return Object.assign({}, first, { attempts: [first] });
+      const second = Object.assign(await runLauncher(api, launcherBody(image, hostScript, arch, false), end, now), { way: 'image-nsenter' });
+      const attempts = [first, second];
+      return second.ok
+        ? Object.assign({}, second, { attempts })
+        : { ok: false, attempts, detail: `${first.detail}; with the image's nsenter: ${second.detail}` };
     },
   };
 }
@@ -343,6 +369,7 @@ module.exports = {
   inspectSelf,
   launcherBody,
   runLauncher,
+  describeAttempt,
   launcherRunner,
   readUnitState,
   readStatus,

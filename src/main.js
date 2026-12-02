@@ -199,6 +199,13 @@ async function runMain(deps) {
   if (credentialRejected) return fail('no-credential', 'ARMO rejected the credential');
   if (!pkg) return fail('binary-download-failed', `no sensor package is pinned for ${arch} in this action release`);
 
+  // Seconds from the step start at each phase, for the start-up measurement.
+  const at = {};
+  const mark = (name) => {
+    at[name] = ((d.now() - startedMs) / 1000).toFixed(1);
+  };
+  mark('reported');
+
   // 5. How to reach the host: sudo on a plain job, the launcher in a container: job.
   let runner;
   if (jobInContainer) {
@@ -221,6 +228,7 @@ async function runMain(deps) {
     gh.saveState('delivery', 'sudo', env);
   }
   const hostDir = runner.kind === 'launcher' ? runner.hostDir : workDir;
+  mark('host-access');
 
   // 6. The agent's whole environment (design D8 and section 6), as a
   // root-only file. Nothing is inherited from the job.
@@ -259,7 +267,10 @@ async function runMain(deps) {
   }
   if (!pkg.sha256) gh.warning('The sensor package has no pinned checksum (test package).');
   gh.saveState('sensor-ref', agentEnv.ARMO_SENSOR_REF || `sha256:${got.sha256}`, env);
+  mark('package');
   const started = await runner.runScript(startPath, left());
+  mark('unit');
+  for (const a of started.attempts || []) gh.info(`ARMO: launcher ${host.describeAttempt(a)}.`);
   fs.rmSync(path.join(workDir, 'key'), { force: true });
   fs.rmSync(path.join(workDir, 'agent.env'), { force: true });
   if (!started.ok) return fail(runner.kind === 'launcher' ? 'docker-missing' : 'unknown', `the host start failed: ${started.detail}`);
@@ -272,6 +283,8 @@ async function runMain(deps) {
     const at = new Date(d.now()).toISOString();
     gh.saveState('ready-at', at, env);
     gh.info(`ARMO: sensor ready after ${((d.now() - startedMs) / 1000).toFixed(1)} s from the step start.`);
+    mark('ready');
+    gh.info(`ARMO: timing, seconds from the step start: start attempted reported ${at.reported}, host access ${at['host-access']}, package ${at.package}, unit started ${at.unit}, ready ${at.ready}.`);
     if (ready.restarts > 0) gh.warning(`ARMO: the sensor restarted ${ready.restarts} time(s) during start-up.`);
     gh.addSummary(`### ARMO protection\n\nMonitored from ${at}.\n`, env);
     outcome(env, 'protected');

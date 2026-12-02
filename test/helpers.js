@@ -138,7 +138,7 @@ function fakeEngine(routes, onLaunch) {
     'POST /containers/armo-sensor-launch/wait': (p, opts, all) => {
       const create = all.filter((c) => c.path.startsWith('/containers/create')).at(-1);
       const ok = onLaunch ? onLaunch(create.opts.json) : true;
-      return json(200, { StatusCode: ok === false ? 1 : 0 });
+      return json(200, { StatusCode: typeof ok === 'number' ? ok : ok === false ? 1 : 0 });
     },
     'GET /containers/armo-sensor-launch/logs': { status: 200, body: Buffer.from('nsenter: failed') },
     'DELETE /containers/': { status: 204, body: Buffer.alloc(0) },

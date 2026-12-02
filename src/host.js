@@ -44,18 +44,23 @@ function startScript(hd) {
     'install -D -m 0755 "$D/pkg/host-agent" /usr/sbin/host-agent',
     'install -D -m 0644 "$D/pkg/config.json" /etc/host-agent/config.json',
     'install -D -m 0644 "$D/pkg/ig-config.yaml" /root/.ig/config.yaml',
-    `install -d -m 0755 ${RUN_DIR} /var/lib/host-agent/profiles`,
+    // An earlier start in the same job: stop it before its files go.
+    `systemctl stop ${UNIT} ${MIRROR_UNIT} 2>/dev/null || true`,
+    `systemctl reset-failed ${UNIT} ${MIRROR_UNIT} 2>/dev/null || true`,
+    // Root-only: the agent log may hold secrets of the job.
+    `install -d -m 0700 ${RUN_DIR}`,
+    'install -d -m 0755 /var/lib/host-agent/profiles',
     `install -d -m 0700 ${KEY_DIR}`,
     `install -m 0400 -o 0 -g 0 "$D/key" ${KEY_FILE}`,
     `install -m 0400 -o 0 -g 0 "$D/agent.env" ${ENV_FILE}`,
     'rm -f "$D/key" "$D/agent.env"',
     `install -m 0755 -o 0 -g 0 "$D/mirror.sh" ${RUN_DIR}/mirror.sh`,
     `rm -f ${RUN_DIR}/status.json ${LOG_FILE} "$D/unit.state" "$D/status.json" "$D/log-ready" "$D/end.result"`,
-    `systemctl stop ${UNIT} ${MIRROR_UNIT} 2>/dev/null || true`,
-    `systemctl reset-failed ${UNIT} ${MIRROR_UNIT} 2>/dev/null || true`,
-    // Restart after a crash, not after the job-end signal (SIGUSR1).
-    `systemd-run --quiet --unit=${UNIT} --collect -p Restart=on-failure -p RestartSec=1 ` +
-      `-p RestartPreventExitStatus=SIGUSR1 -p UMask=0077 -p EnvironmentFile=${ENV_FILE} ` +
+    // Restart after a crash, not after the job-end signal (SIGUSR1). No
+    // --collect: a failed unit stays loaded, so its exit status and restart
+    // count stay readable. A short stop timeout keeps the job end fast.
+    `systemd-run --quiet --unit=${UNIT} -p Restart=on-failure -p RestartSec=1 ` +
+      `-p RestartPreventExitStatus=SIGUSR1 -p TimeoutStopSec=3 -p UMask=0077 -p EnvironmentFile=${ENV_FILE} ` +
       `-p StandardOutput=append:${LOG_FILE} -p StandardError=append:${LOG_FILE} /usr/sbin/host-agent`,
     `systemd-run --quiet --unit=${MIRROR_UNIT} --collect -p UMask=0022 /bin/sh ${RUN_DIR}/mirror.sh "$D"`,
     '',
@@ -78,17 +83,19 @@ function mirrorScript() {
 }
 
 // The end script: job-end signal, wait up to waitSec for the last flush,
-// stop both units, delete the key folder. Writes the wait result to the work folder.
+// delete the key (first, so a slow stop cannot keep it), stop both units.
+// Idempotent: it also runs after a start that failed half way.
 function endScript(hd, waitSec) {
   const tenths = Math.max(1, Math.round(waitSec * 10));
   return [
     `D=${shq(hd)}`,
+    'rm -f "$D/key" "$D/agent.env"',
     `systemctl kill --kill-whom=main -s SIGUSR1 ${UNIT} 2>/dev/null || true`,
     'i=0',
     `while systemctl is-active -q ${UNIT} && [ "$i" -lt ${tenths} ]; do sleep 0.1; i=$((i+1)); done`,
     `if systemctl is-active -q ${UNIT}; then echo timeout > "$D/end.result"; else echo "exited $i" > "$D/end.result"; fi`,
-    `systemctl stop ${UNIT} ${MIRROR_UNIT} 2>/dev/null || true`,
     `rm -rf ${KEY_DIR}`,
+    `systemctl stop --no-block ${UNIT} ${MIRROR_UNIT} 2>/dev/null || true`,
     '',
   ].join('\n');
 }
@@ -121,7 +128,8 @@ function defaultExec(cmd, args, opts) {
   return { status: r.status, stdout: r.stdout || '', stderr: r.stderr || '', timedOut: Boolean(r.error && r.error.code === 'ETIMEDOUT') };
 }
 
-function firstLine(s) {
+// The last line of a tool's output: where sh and sudo put the error.
+function lastLine(s) {
   return String(s || '').trim().split('\n').pop().slice(0, 200);
 }
 
@@ -136,7 +144,7 @@ function sudoRunner(exec) {
     async runScript(scriptPath, timeoutMs) {
       const r = run('sudo', ['-n', '/bin/sh', scriptPath], { timeoutMs });
       if (r.status === 0) return { ok: true };
-      return { ok: false, detail: r.timedOut ? 'timed out' : firstLine(r.stderr) || `exit ${r.status}` };
+      return { ok: false, detail: r.timedOut ? 'timed out' : lastLine(r.stderr) || `exit ${r.status}` };
     },
   };
 }
@@ -191,24 +199,32 @@ function launcherBody(image, hostScript, arch, useHostNsenter) {
   return body;
 }
 
-async function runLauncher(api, body, timeoutMs, now) {
+// Runs one launcher container until it exits or `end` passes.
+// Returns { ok } or { ok: false, detail, ran }: `ran` is false when the script
+// surely did not run (create or start failed, or the loader or nsenter was
+// not found: exit 126 or 127), so a second way may try it.
+async function runLauncher(api, body, end, now) {
   const clock = now || Date.now;
-  const end = clock() + timeoutMs;
   const left = () => Math.max(1000, end - clock());
   await api.request('DELETE', `/containers/${LAUNCHER}?force=1`, { timeoutMs: left() }).catch(() => {});
-  const created = await api.request('POST', `/containers/create?name=${LAUNCHER}`, { json: body, timeoutMs: left() });
-  if (created.status !== 201) return { ok: false, detail: `create: ${apiError(created)}` };
+  let created;
+  try {
+    created = await api.request('POST', `/containers/create?name=${LAUNCHER}`, { json: body, timeoutMs: left() });
+  } catch (err) {
+    return { ok: false, ran: false, detail: (err && err.code) || 'launcher error' };
+  }
+  if (created.status !== 201) return { ok: false, ran: false, detail: `create: ${apiError(created)}` };
   try {
     const started = await api.request('POST', `/containers/${LAUNCHER}/start`, { timeoutMs: left() });
-    if (started.status !== 204) return { ok: false, detail: `start: ${apiError(started)}` };
+    if (started.status !== 204) return { ok: false, ran: false, detail: `start: ${apiError(started)}` };
     const waited = await api.request('POST', `/containers/${LAUNCHER}/wait`, { timeoutMs: left() });
     const code = waited.status === 200 ? JSON.parse(waited.body.toString('utf8')).StatusCode : -1;
     if (code === 0) return { ok: true };
     const logs = await api.request('GET', `/containers/${LAUNCHER}/logs?stdout=1&stderr=1&tail=5`, { timeoutMs: left() }).catch(() => undefined);
     const text = logs && logs.status === 200 ? logs.body.toString('utf8').replace(/[^\x20-\x7e\n]/g, '') : '';
-    return { ok: false, detail: `exit ${code}${text ? `: ${firstLine(text)}` : ''}` };
+    return { ok: false, ran: code !== 126 && code !== 127, detail: `exit ${code}${text ? `: ${lastLine(text)}` : ''}` };
   } catch (err) {
-    return { ok: false, detail: (err && err.code) || 'launcher error' };
+    return { ok: false, ran: true, detail: (err && err.code) || 'launcher error' };
   } finally {
     await api.request('DELETE', `/containers/${LAUNCHER}?force=1`, { timeoutMs: 5000 }).catch(() => {});
   }
@@ -222,12 +238,15 @@ function launcherRunner(api, { image, hostDir, workDir, arch, now }) {
     hostPath(p) {
       return hostDir + p.slice(workDir.length);
     },
+    // Both ways share one deadline. The second way (the image's own nsenter)
+    // runs only when the first surely did not run the script, so a script
+    // never runs twice.
     async runScript(scriptPath, timeoutMs) {
+      const end = (now || Date.now)() + timeoutMs;
       const hostScript = hostDir + scriptPath.slice(workDir.length);
-      const first = await runLauncher(api, launcherBody(image, hostScript, arch, true), timeoutMs, now);
-      if (first.ok) return first;
-      // The host's loader path can differ; try the image's own nsenter.
-      const second = await runLauncher(api, launcherBody(image, hostScript, arch, false), timeoutMs, now);
+      const first = await runLauncher(api, launcherBody(image, hostScript, arch, true), end, now);
+      if (first.ok || first.ran) return first;
+      const second = await runLauncher(api, launcherBody(image, hostScript, arch, false), end, now);
       return second.ok ? second : { ok: false, detail: `${first.detail}; with the image's nsenter: ${second.detail}` };
     },
   };
@@ -277,7 +296,10 @@ async function waitReady(dir, { deadlineAt, pollMs }, fsx, nowFn) {
     const unit = readUnitState(dir, fsx);
     if (unit) {
       if (unit.active) everActive = true;
-      if (!unit.active && everActive && unit.state !== 'activating') {
+      // `failed` is final (start limit reached); `inactive` after restarts too.
+      // `activating` and `deactivating` happen inside an auto-restart.
+      const final = unit.state === 'failed' || (unit.state === 'inactive' && (everActive || unit.restarts > 0));
+      if (final) {
         return { ready: false, reason: 'sensor-exited', exitCode: unit.exitStatus, waitedMs: now() - start };
       }
       const status = readStatus(dir, fsx);

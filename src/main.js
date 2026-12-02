@@ -147,7 +147,8 @@ async function runMain(deps) {
   const arch = identity.normaliseArch(env.RUNNER_ARCH, process.arch);
   const versions = d.versions || pkgmod.readVersions(VERSIONS_FILE);
   const pkg = skip ? undefined : pkgmod.packageFor(arch, versions, gh.getInput('sensor-package', env), gh.getInput('sensor-package-sha256', env));
-  const download = pkg ? pkgmod.fetchAndUnpack(pkg, path.join(workDir, 'pkg'), d.fetchImpl, left()) : undefined;
+  const stopDownload = new AbortController();
+  const download = pkg ? pkgmod.fetchAndUnpack(pkg, path.join(workDir, 'pkg'), d.fetchImpl, left(), stopDownload.signal) : undefined;
 
   // 4. "Start attempted": before the sensor starts, also when it is skipped.
   let receiverUrl;
@@ -188,6 +189,7 @@ async function runMain(deps) {
   gh.saveState('launch', 'starting', env);
 
   const fail = (reason, detail) => {
+    stopDownload.abort(); // an early end: do not keep downloading the package
     gh.saveState('sensor-reason', reason, env);
     outcome(env, 'not-protected', reason);
     gh.warning(`ARMO protection did not start (${reason}): ${detail}. The job continues without monitoring.`);

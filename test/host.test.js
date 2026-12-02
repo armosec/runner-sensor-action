@@ -17,7 +17,10 @@ test('envFile: systemd format, quotes escaped, bad names dropped', () => {
 test('startScript: unit with restart on failure, not after SIGUSR1; key moved to a root-only file', () => {
   const s = host.startScript('/home/runner/work/_temp/armo-sensor');
   assert.match(s, /D='\/home\/runner\/work\/_temp\/armo-sensor'/);
-  assert.match(s, /systemd-run --quiet --unit=armo-sensor --collect -p Restart=on-failure -p RestartSec=1 -p RestartPreventExitStatus=SIGUSR1/);
+  // No --collect on the agent unit: a failed unit keeps its exit status and restart count.
+  assert.match(s, /systemd-run --quiet --unit=armo-sensor -p Restart=on-failure -p RestartSec=1 -p RestartPreventExitStatus=SIGUSR1 -p TimeoutStopSec=3/);
+  assert.match(s, /install -d -m 0700 \/run\/armo\/runner-sensor/);
+  assert.ok(s.indexOf('systemctl stop') < s.indexOf('rm -f /run/armo/runner-sensor/status.json'));
   assert.match(s, /install -m 0400 -o 0 -g 0 "\$D\/key" \/run\/armo-key\/access-key/);
   assert.match(s, /rm -f "\$D\/key" "\$D\/agent.env"/);
   assert.match(s, /--unit=armo-sensor-mirror/);
@@ -29,6 +32,10 @@ test('endScript: SIGUSR1 to the main process, a 5 s wait, stop, key folder delet
   assert.match(s, /systemctl kill --kill-whom=main -s SIGUSR1 armo-sensor/);
   assert.match(s, /-lt 50/);
   assert.match(s, /rm -rf \/run\/armo-key/);
+  // The key goes before the (possibly slow) stop; work-folder copies go too.
+  assert.ok(s.indexOf('rm -rf /run/armo-key') < s.indexOf('systemctl stop'));
+  assert.match(s, /systemctl stop --no-block/);
+  assert.match(s, /rm -f "\$D\/key" "\$D\/agent.env"/);
 });
 
 test('writeWorkFiles: key and env 0600, never in the scripts', () => {
@@ -69,19 +76,28 @@ test('launcherBody: host nsenter through the host loader, root, privileged, host
   assert.equal(own.HostConfig.Mounts, undefined);
 });
 
-test('launcherRunner: falls back to the image nsenter, then reports both errors', async () => {
+test('launcherRunner: falls back to the image nsenter only when the loader was not found', async () => {
   let n = 0;
-  const api = fakeEngine({}, () => (++n === 2));
+  const api = fakeEngine({}, () => (++n === 1 ? 127 : true));
   const r = host.launcherRunner(api, { image: 'i', hostDir: '/h/armo-sensor', workDir: '/w/armo-sensor', arch: 'x64' });
   const ok = await r.runScript('/w/armo-sensor/start.sh', 5000);
   assert.equal(ok.ok, true);
   const creates = api.calls.filter((c) => c.path.startsWith('/containers/create'));
   assert.equal(creates.length, 2);
   assert.deepEqual(creates[0].opts.json.Cmd.slice(-1), ['/h/armo-sensor/start.sh']);
-  const bad = host.launcherRunner(fakeEngine({}, () => false), { image: 'i', hostDir: '/h', workDir: '/w', arch: 'x64' });
-  const fail = await bad.runScript('/w/start.sh', 5000);
+  assert.deepEqual(creates[1].opts.json.Entrypoint, ['nsenter']);
+  const both = host.launcherRunner(fakeEngine({}, () => 127), { image: 'i', hostDir: '/h', workDir: '/w', arch: 'x64' });
+  const fail = await both.runScript('/w/start.sh', 5000);
   assert.equal(fail.ok, false);
-  assert.match(fail.detail, /exit 1.*with the image's nsenter: exit 1/);
+  assert.match(fail.detail, /exit 127.*with the image's nsenter: exit 127/);
+});
+
+test('launcherRunner: a script that ran and failed is not run a second time', async () => {
+  const api = fakeEngine({}, () => false);
+  const r = host.launcherRunner(api, { image: 'i', hostDir: '/h', workDir: '/w', arch: 'x64' });
+  const fail = await r.runScript('/w/start.sh', 5000);
+  assert.equal(fail.ok, false);
+  assert.equal(api.calls.filter((c) => c.path.startsWith('/containers/create')).length, 1);
 });
 
 test('sudoRunner: sudo -n /bin/sh <script>', async () => {
@@ -121,6 +137,19 @@ test('waitReady: a unit that was active and stopped is sensor-exited; nothing is
   assert.deepEqual([r.reason, r.exitCode], ['sensor-exited', 2]);
   const empty = await host.waitReady(tmp(), { deadlineAt: Date.now() + 30, pollMs: 5 });
   assert.equal(empty.reason, 'start-timeout');
+});
+
+test('waitReady: failed is final even if active was never seen; inactive after restarts too; deactivating is not', async () => {
+  const write = (dir, state, restarts) => fs.writeFileSync(path.join(dir, 'unit.state'), `ActiveState=${state}\nNRestarts=${restarts}\nExecMainStatus=1\n`);
+  const a = tmp();
+  write(a, 'failed', 5);
+  assert.deepEqual((await host.waitReady(a, { deadlineAt: Date.now() + 1000, pollMs: 1 })).reason, 'sensor-exited');
+  const b = tmp();
+  write(b, 'inactive', 2);
+  assert.deepEqual((await host.waitReady(b, { deadlineAt: Date.now() + 1000, pollMs: 1 })).reason, 'sensor-exited');
+  const c = tmp();
+  write(c, 'deactivating', 1);
+  assert.equal((await host.waitReady(c, { deadlineAt: Date.now() + 30, pollMs: 5 })).reason, 'start-timeout');
 });
 
 test('readEndResult', () => {

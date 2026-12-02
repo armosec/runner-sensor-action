@@ -67,7 +67,16 @@ function summaryFor(s) {
 
 async function runPost(deps) {
   const d = Object.assign(
-    { env: process.env, fetchImpl: globalThis.fetch, api: undefined, exec: undefined, fsx: undefined, dockerSocket: () => (fs.existsSync('/var/run/docker.sock') ? '/var/run/docker.sock' : ''), hostname: os.hostname, now: Date.now },
+    {
+      env: process.env,
+      fetchImpl: globalThis.fetch,
+      api: undefined,
+      exec: undefined,
+      fsx: undefined,
+      dockerSocket: () => ['/var/run/docker.sock', '/run/docker.sock'].find((p) => fs.existsSync(p)) || '',
+      hostname: os.hostname,
+      now: Date.now,
+    },
     deps || {},
   );
   const env = d.env;
@@ -88,9 +97,11 @@ async function runPost(deps) {
     };
     s = sensorState(launch, gh.getState('sensor-reason', env), found);
 
-    // Job end on the host: SIGUSR1, wait for the flush, stop, delete the key.
-    if (gh.getState('unit-started', env) === 'true') {
-      const delivery = gh.getState('delivery', env);
+    // Job end on the host: SIGUSR1, wait for the flush, delete the key, stop.
+    // It runs whenever the main step chose a way to the host, also after a
+    // start that failed half way: the unit or the key may exist anyway.
+    const delivery = gh.getState('delivery', env);
+    if (delivery === 'sudo' || delivery === 'launcher') {
       let runner;
       let hostDir = workDir;
       let why = 'the Docker socket is gone';
@@ -127,8 +138,8 @@ async function runPost(deps) {
         const ran = await runner.runScript(endPath, Math.min((FLUSH_WAIT_SEC + 5) * 1000, left()));
         const end = host.readEndResult(workDir, d.fsx);
         if (!ran.ok) gh.warning(`ARMO: the job-end step failed (${ran.detail}). The last events can be lost, and the key file may remain until the runner is discarded.`);
-        else if (end && end.exited) gh.info(`ARMO: sensor sent its last events and exited (${(end.waitedMs / 1000).toFixed(1)} s).`);
-        else if (end) gh.warning('ARMO: the sensor did not exit within 5 s of the job-end signal. The last events can be lost.');
+        else if (end && end.exited && s.state === 'running') gh.info(`ARMO: sensor sent its last events and exited (${(end.waitedMs / 1000).toFixed(1)} s).`);
+        else if (end && !end.exited) gh.warning('ARMO: the sensor did not exit within 5 s of the job-end signal. The last events can be lost.');
       } else {
         gh.warning(`ARMO: the job-end signal was not sent (${why}).`);
       }

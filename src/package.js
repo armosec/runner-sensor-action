@@ -12,6 +12,10 @@ const { Readable, Transform, Writable } = require('node:stream');
 const { pipeline } = require('node:stream/promises');
 
 const REQUIRED = ['host-agent', 'config.json', 'ig-config.yaml'];
+// The checksum is known only at the end of the stream, so a wrong or hostile
+// package must not fill the runner's disk or memory before that.
+const MAX_TOTAL_BYTES = 512 * 1024 * 1024;
+const MAX_NAME_BYTES = 4096;
 
 // The pinned package for this CPU type, or a local test package.
 // Returns { file } | { url, sha256 } (+ format) | undefined.
@@ -54,7 +58,9 @@ function safeName(name) {
 // A Writable that unpacks a tar stream into dir. Regular files and folders
 // only: links and devices are refused, so the package cannot point the
 // install at another file of the runner.
-function tarExtractor(dir) {
+function tarExtractor(dir, maxTotal) {
+  const limit = maxTotal || MAX_TOTAL_BYTES;
+  let total = 0;
   let buf = Buffer.alloc(0);
   let file = null; // { fd, left, pad }
   let skip = 0; // bytes of a header extension to skip
@@ -109,6 +115,9 @@ function tarExtractor(dir) {
         return;
       }
       const size = octal(h.subarray(124, 136));
+      if (!Number.isSafeInteger(size) || size < 0) throw new Error('the package has a bad tar header');
+      total += size;
+      if (total > limit) throw new Error('the package is larger than the limit');
       const type = String.fromCharCode(h[156] || 48);
       const pad = (512 - (size % 512)) % 512;
       let name = h.subarray(0, 100).toString('utf8').replace(/\0.*$/s, '');
@@ -119,6 +128,7 @@ function tarExtractor(dir) {
         longName = null;
       }
       if (type === 'L') {
+        if (size > MAX_NAME_BYTES) throw new Error('the package has a too long file name');
         gnuLong = { left: size, pad, chunks: [] };
         continue;
       }
@@ -131,7 +141,7 @@ function tarExtractor(dir) {
         if (rel) fs.mkdirSync(path.join(dir, rel), { recursive: true });
         continue;
       }
-      if (type !== '0' && type !== '\0' && type !== '7') {
+      if (type !== '0' && type !== '7') {
         throw new Error(`the package holds a link or a special file: ${name}`);
       }
       if (!rel) throw new Error(`the package holds an unsafe path: ${name}`);
@@ -142,9 +152,20 @@ function tarExtractor(dir) {
       files.push(rel);
     }
   };
+  const closeFile = () => {
+    if (file) {
+      try {
+        fs.closeSync(file.fd);
+      } catch (err) {
+        // already closed
+      }
+      file = null;
+    }
+  };
   const w = new Writable({
     write(chunk, enc, cb) {
       try {
+        if (ended) return cb(); // data after the end marker is ignored
         buf = buf.length ? Buffer.concat([buf, chunk]) : chunk;
         next();
         cb();
@@ -154,10 +175,14 @@ function tarExtractor(dir) {
     },
     final(cb) {
       if (file) {
-        fs.closeSync(file.fd);
+        closeFile();
         return cb(new Error('the package ended in the middle of a file'));
       }
       return cb();
+    },
+    destroy(err, cb) {
+      closeFile();
+      cb(err);
     },
   });
   w.files = files;
@@ -183,10 +208,12 @@ function decompressor(format) {
 
 // Downloads (or reads) the package, checks its sha256 and unpacks it into dir,
 // all in one stream. Returns { ok, sha256, ms } or { ok: false, reason, detail }.
-async function fetchAndUnpack(pkg, dir, fetchImpl, timeoutMs) {
+// `abort` (an AbortSignal) lets the caller stop the download early.
+async function fetchAndUnpack(pkg, dir, fetchImpl, timeoutMs, abort) {
   const fail = (detail) => ({ ok: false, reason: 'binary-download-failed', detail });
   const t0 = Date.now();
-  const signal = AbortSignal.timeout(timeoutMs);
+  const timer = AbortSignal.timeout(timeoutMs);
+  const signal = abort ? AbortSignal.any([timer, abort]) : timer;
   try {
     fs.mkdirSync(dir, { recursive: true });
     let source;

@@ -154,12 +154,32 @@ test('plain job without sudo: not monitored, the reason names sudo', async () =>
   assert.match(fs.readFileSync(env.GITHUB_STEP_SUMMARY, 'utf8'), /Not monitored/);
 });
 
-test('the host start fails: not monitored, key files removed', async () => {
+test('the host start fails: not monitored, key files removed; post still runs the job end on the host', async () => {
   const env = pkgEnv();
-  const r = await runMain(deps(env, fakeFetch([200]), { exec: plainHost(env, { start: false }) }));
+  const f = fakeFetch([200]);
+  const exec = plainHost(env, { start: false });
+  const r = await runMain(deps(env, f, { exec }));
   assert.equal(r.started, false);
   assert.ok(!fs.existsSync(path.join(workDir(env), 'key')));
   assert.ok(!fs.existsSync(path.join(workDir(env), 'agent.env')));
+  // The unit or the key may exist after a half-done start: the end script runs.
+  await runPost({ env: postEnv(env), fetchImpl: f, exec });
+  assert.ok(exec.calls.some((c) => String(c.args[2]).endsWith('end.sh')));
+});
+
+test('an early failure stops the package download', async () => {
+  const env = jobEnv({ 'INPUT_START-TIMEOUT': '60' });
+  let signal;
+  const slowFetch = async (url, opts) => {
+    if (url.endsWith('/api/v1/servicediscovery')) return { ok: true, status: 200, json: async () => ({ response: { 'event-receiver-http': 'https://report-test.armosec.io/' } }) };
+    if (opts && opts.method === 'POST') return { ok: true, status: 200 };
+    signal = opts.signal;
+    return new Promise((resolve, reject) => opts.signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))));
+  };
+  const versions = { binary: { x64: { url: 'https://example.com/p.tar.zst', sha256: 'a'.repeat(64) } } };
+  const r = await runMain(deps(env, slowFetch, { exec: fakeExec({ sudo: false }), versions }));
+  assert.equal(r.reason, 'unknown');
+  assert.equal(signal.aborted, true);
 });
 
 test('no package pinned: binary-download-failed, no sudo', async () => {

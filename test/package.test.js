@@ -72,6 +72,63 @@ test('tar: a link or an unsafe path is refused', async () => {
   assert.equal(pkg.safeName('./host-agent'), 'host-agent');
 });
 
+test('tar: the extractor refuses a path traversal, a hard link, and too much data; GNU long names and small chunks work', async () => {
+  const { tarExtractor } = pkg;
+  const { pipeline } = require('node:stream/promises');
+  const { Readable } = require('node:stream');
+  const { tarOf } = require('./helpers');
+  const docker = require('../src/docker');
+  const run = async (tar, limit, chunk) => {
+    const dir = tmp();
+    const parts = [];
+    for (let i = 0; i < tar.length; i += chunk || tar.length) parts.push(tar.subarray(i, i + (chunk || tar.length)));
+    const out = tarExtractor(dir, limit);
+    try {
+      await pipeline(Readable.from(parts), out);
+      return { ok: true, dir, files: out.files };
+    } catch (err) {
+      return { ok: false, err: err.message };
+    }
+  };
+  const header = (name, type, size) => {
+    const h = docker.tarOneFile(name, Buffer.alloc(size || 0), 0o644).subarray(0, 512);
+    h.write(type, 156);
+    let sum = 0;
+    h.fill(' ', 148, 156);
+    for (const b of h) sum += b;
+    h.write(sum.toString(8).padStart(6, '0') + '\0 ', 148);
+    return h;
+  };
+  assert.match((await run(tarOf({ '../evil': 'x' }))).err, /unsafe path/);
+  assert.match((await run(Buffer.concat([header('hard', '1'), Buffer.alloc(1024)]))).err, /link or a special file/);
+  assert.match((await run(tarOf({ big: 'x'.repeat(2000) }), 1000)).err, /larger than the limit/);
+  const longName = 'd/'.repeat(80) + 'host-agent';
+  const nameBuf = Buffer.from(longName + '\0');
+  const gnu = Buffer.concat([header('././@LongLink', 'L', nameBuf.length), nameBuf, Buffer.alloc((512 - (nameBuf.length % 512)) % 512)]);
+  const file = docker.tarOneFile('short', 'agent', 0o755).subarray(0, -1024);
+  for (const chunk of [1, 7, 511, 513]) {
+    const r = await run(Buffer.concat([gnu, file, Buffer.alloc(1024)]), undefined, chunk);
+    assert.equal(r.ok, true, `chunk ${chunk}: ${r.err}`);
+    assert.equal(fs.readFileSync(path.join(r.dir, longName), 'utf8'), 'agent');
+  }
+});
+
+test('fetchAndUnpack: the caller can stop the download', async () => {
+  const p = makePackage('zst');
+  const body = fs.readFileSync(p);
+  const fetchImpl = async (url, opts) => new Promise((resolve, reject) => {
+    opts.signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })));
+    setTimeout(() => resolve(new Response(body)), 5000);
+  });
+  const stop = new AbortController();
+  const t0 = Date.now();
+  const pending = pkg.fetchAndUnpack({ url: 'https://example.com/p.tar.zst', format: 'zst' }, tmp(), fetchImpl, 10000, stop.signal);
+  stop.abort();
+  const r = await pending;
+  assert.equal(r.ok, false);
+  assert.ok(Date.now() - t0 < 2000);
+});
+
 test('fetchAndUnpack: a broken stream fails, does not throw', async () => {
   const dir = tmp();
   const bad = path.join(dir, 'bad.tar.zst');

@@ -200,9 +200,11 @@ async function runMain(deps) {
   gh.saveState('launch', 'starting', env);
 
   let runner; // set in step 5; fail() discards its early-created launcher
-  const fail = (reason, detail) => {
+  const fail = async (reason, detail) => {
     stopDownload.abort(); // an early end: do not keep downloading the package
-    if (runner && runner.discard) runner.discard().catch(() => {});
+    // Remove an early-created launcher before the step ends, so the delete can
+    // never hit the post step's own launcher of the same name.
+    if (runner && runner.discard) await runner.discard().catch(() => {});
     gh.saveState('sensor-reason', reason, env);
     outcome(env, 'not-protected', reason);
     gh.warning(`ARMO protection did not start (${reason}): ${detail}. The job continues without monitoring.`);

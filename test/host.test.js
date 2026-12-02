@@ -19,8 +19,15 @@ test('startScript: unit with restart on failure, not after SIGUSR1; key moved to
   assert.match(s, /D='\/home\/runner\/work\/_temp\/armo-sensor'/);
   // No --collect on the agent unit: a failed unit keeps its exit status and restart count.
   assert.match(s, /systemd-run --quiet --no-block --unit=armo-sensor -p Restart=on-failure -p RestartSec=1 -p RestartPreventExitStatus=SIGUSR1 -p TimeoutStopSec=3/);
-  // The binary is moved, not copied, and owned by root.
-  assert.match(s, /mv -f "\$D\/pkg\/host-agent" \/usr\/sbin\/host-agent.new\nchown 0:0 \/usr\/sbin\/host-agent.new\nchmod 0755/);
+  // The package files are moved into a root-only staging folder, checked
+  // there (regular file, not a link), and only then get owner and mode.
+  assert.match(s, /S=\$\(mktemp -d \/usr\/sbin\/\.armo-stage\.XXXXXX\)/);
+  const moveAt = s.indexOf('mv -fT "$D/pkg/$f" "$S/$f"');
+  const checkAt = s.indexOf('if [ -L "$S/$f" ] || [ ! -f "$S/$f" ]');
+  const chownAt = s.indexOf('chown 0:0 "$S/host-agent"');
+  assert.ok(moveAt > 0 && moveAt < checkAt && checkAt < chownAt);
+  assert.ok(!/chown [^\n]*"\$D\//.test(s) && !/chmod [^\n]*"\$D\//.test(s));
+  assert.match(s, /mv -fT "\$S\/host-agent" \/usr\/sbin\/host-agent/);
   assert.match(s, /install -d -m 0700 \/run\/armo\/runner-sensor/);
   assert.ok(s.indexOf('systemctl stop') < s.indexOf('rm -f /run/armo/runner-sensor/status.json'));
   assert.match(s, /install -m 0400 -o 0 -g 0 "\$D\/key" \/run\/armo-key\/access-key/);

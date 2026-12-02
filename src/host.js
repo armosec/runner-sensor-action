@@ -22,6 +22,9 @@ const ENV_FILE = `${KEY_DIR}/agent.env`;
 const LOG_FILE = `${RUN_DIR}/agent.log`;
 const READY_LINE = 'started open tracing'; // agents without a status file
 const LAUNCHER = 'armo-sensor-launch';
+// Staging folders for the package files, on the same file system as
+// /usr/sbin, so the move into place stays a rename.
+const RUN_STAGE = '/usr/sbin/.armo-stage';
 const HOST_ROOT = '/armo-host';
 
 function shq(v) {
@@ -72,15 +75,23 @@ function startScript(hd) {
     `  systemctl reset-failed ${UNIT} ${MIRROR_UNIT} 2>/dev/null || true`,
     'fi',
     't1=$(ms)',
-    // Move, not copy: the binary is large, and the work folder is on the
-    // same file system on hosted runners (a copy happens only otherwise).
+    // The package files are in a folder the job can change. Move them (no
+    // copy: the binary is large) into a new root-only staging folder first;
+    // only there, where the job cannot swap them any more, check that each is
+    // a regular file and not a link, and only then change owner and mode.
+    `S=$(mktemp -d ${RUN_STAGE}.XXXXXX)`,
+    'for f in host-agent config.json ig-config.yaml; do',
+    '  mv -fT "$D/pkg/$f" "$S/$f"',
+    '  if [ -L "$S/$f" ] || [ ! -f "$S/$f" ]; then rm -rf "$S"; echo "package file $f is not a regular file" >&2; exit 3; fi',
+    'done',
+    'chown 0:0 "$S/host-agent" "$S/config.json" "$S/ig-config.yaml"',
+    'chmod 0755 "$S/host-agent"',
+    'chmod 0644 "$S/config.json" "$S/ig-config.yaml"',
     'mkdir -p /etc/host-agent /root/.ig',
-    'mv -f "$D/pkg/host-agent" /usr/sbin/host-agent.new',
-    'chown 0:0 /usr/sbin/host-agent.new',
-    'chmod 0755 /usr/sbin/host-agent.new',
-    'mv -f /usr/sbin/host-agent.new /usr/sbin/host-agent',
-    'install -m 0644 -o 0 -g 0 "$D/pkg/config.json" /etc/host-agent/config.json',
-    'install -m 0644 -o 0 -g 0 "$D/pkg/ig-config.yaml" /root/.ig/config.yaml',
+    'mv -fT "$S/host-agent" /usr/sbin/host-agent',
+    'mv -fT "$S/config.json" /etc/host-agent/config.json',
+    'mv -fT "$S/ig-config.yaml" /root/.ig/config.yaml',
+    'rmdir "$S"',
     't2=$(ms)',
     // Root-only: the agent log may hold secrets of the job.
     `install -d -m 0700 ${RUN_DIR}`,

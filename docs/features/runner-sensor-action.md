@@ -58,6 +58,8 @@ Delivery (`send` in `src/report.js`): one try and one retry inside 10 seconds. H
 | `enabled: false` | `skipped-disabled` |
 | No `account-id` or `access-key` (a pull request from a fork) | Nothing is sent and nothing starts. The post step writes a notice to the job summary |
 | No Docker daemon | `launch` with `starting`, then `never-started` with reason `docker-missing` |
+| ARMO rejects the credential (401, 402, 403) on the `launch` | The sensor does not start. `never-started` with reason `no-credential`. Nothing more is sent |
+| No answer from ARMO (network) | The sensor still starts. Nothing is reported |
 
 ## How the sensor starts
 

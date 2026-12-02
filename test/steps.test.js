@@ -72,7 +72,9 @@ test('bad credential: launch gets 401, nothing more is sent', async () => {
   const env = jobEnv({ 'INPUT_SENSOR-IMAGE-ARCHIVE': '/tmp/a.tar.gz' });
   const f = fakeFetch([401]);
   const run = healthyDocker();
-  await runMain(deps(env, f, run));
+  const r = await runMain(deps(env, f, run));
+  assert.deepEqual(r, { launch: 'starting', started: false, reason: 'no-credential' });
+  assert.equal(run.calls.length, 0);
   assert.equal(f.posts().length, 1);
   await runPost({ env: postEnv(env), fetchImpl: f, run });
   assert.equal(f.posts().length, 1);

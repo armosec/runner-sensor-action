@@ -85,6 +85,7 @@ async function runMain(deps) {
   }
 
   // 3. "Start attempted": before the sensor starts, also when it is skipped.
+  let credentialRejected = false;
   if (receiverUrl) {
     const msg = report.envelope({
       actionVersion: action.version,
@@ -105,6 +106,7 @@ async function runMain(deps) {
     } else if (res.stop) {
       gh.warning(`ARMO rejected the credential (HTTP ${res.status}). Check the account-id and access-key secrets. Nothing more is reported for this job.`);
       gh.saveState('credential-rejected', 'true', env);
+      credentialRejected = true;
     } else {
       gh.warning(`ARMO: the start-attempted report failed (${res.error}). The sensor still starts.`);
     }
@@ -119,6 +121,13 @@ async function runMain(deps) {
       gh.info(`ARMO: ${skip.detail}.`);
     }
     return { launch: skip.reason };
+  }
+  if (credentialRejected) {
+    // An agent with a rejected key cannot report. Do not start it.
+    gh.saveState('launch', 'starting', env);
+    gh.saveState('sensor-reason', 'no-credential', env);
+    gh.setOutput('sensor-state', 'never-started', env);
+    return { launch: 'starting', started: false, reason: 'no-credential' };
   }
   if (!haveCredential) {
     gh.saveState('launch', 'no-credential', env);

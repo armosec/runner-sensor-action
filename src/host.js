@@ -95,9 +95,10 @@ function startScript(hd, binSha) {
     // unpacked, and only then change owner and mode. Relative names: the
     // working folder is pinned to the real $D (and pkg is pinned the same way).
     `S=$(mktemp -d ${RUN_STAGE}.XXXXXX)`,
-    // dash gives the script the exit status of the trap's last command, so
-    // the trap keeps the script's own status (exit 3 or 4 must stay).
-    `trap 'rc=$?; rm -f "$S"/* 2>/dev/null; rmdir "$S" 2>/dev/null; exit $rc' EXIT`,
+    // set -e also applies inside the trap: on success $S is already gone and
+    // rmdir fails. So the trap turns it off and keeps the script's own status
+    // (exit 3 or 4 must stay).
+    `trap 'rc=$?; set +e; rm -f "$S"/* 2>/dev/null; rmdir "$S" 2>/dev/null; exit $rc' EXIT`,
     '( cd -P -- pkg && [ "$(pwd -P)" = "$D/pkg" ] && for f in host-agent config.json ig-config.yaml; do mv -fT "$f" "$S/$f"; done ) || { echo "the package folder moved" >&2; exit 4; }',
     'for f in key agent.env mirror.sh; do mv -fT "$f" "$S/$f"; done',
     'for f in host-agent config.json ig-config.yaml key agent.env mirror.sh; do',

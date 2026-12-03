@@ -43,8 +43,8 @@ test('startScript: unit with restart on failure, not after SIGUSR1; key moved to
   assert.match(s, /install -d -m 0700 \/run\/armo\/runner-sensor/);
   assert.ok(s.indexOf('systemctl stop') < s.indexOf('rm -f /run/armo/runner-sensor/status.json'));
   // The staging folder is cleaned on any exit, without rm -rf.
-  // ... and the trap keeps the script's exit status (dash takes the trap's).
-  assert.match(s, /trap 'rc=\$\?; rm -f "\$S"\/\* 2>\/dev\/null; rmdir "\$S" 2>\/dev\/null; exit \$rc' EXIT/);
+  // ... and the trap turns set -e off and keeps the script's exit status.
+  assert.match(s, /trap 'rc=\$\?; set \+e; rm -f "\$S"\/\* 2>\/dev\/null; rmdir "\$S" 2>\/dev\/null; exit \$rc' EXIT/);
   assert.ok(!s.includes('rm -rf "$S"'));
   assert.match(s, /--unit=armo-sensor-mirror/);
   assert.ok(!s.includes('test-key'));

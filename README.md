@@ -63,4 +63,12 @@ Dependabot secret too, so Dependabot runs are covered.
   secret.
 - Job code with root can read the access key and stop the sensor. Use the limited agent key.
 
+## Sensor package (maintainers)
+
+`sensor-artifact.json` pins one release of the public runner package
+(`https://package-distribution.armosec.io/host-agent/runner/<tag>/`) by URL and SHA-256 per CPU
+type. To move the pin, run the manual workflow `update-sensor-pin` with the agent release tag. It
+downloads both packages, checks them with the action's own code, writes the pin and opens a pull
+request. The pin never moves by itself.
+
 Details: [docs/features/runner-sensor-action.md](docs/features/runner-sensor-action.md).

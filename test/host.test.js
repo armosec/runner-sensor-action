@@ -1,0 +1,268 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const host = require('../src/host');
+const { fakeEngine, hostWrites, json } = require('./helpers');
+
+const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'host-'));
+
+test('envFile: systemd format, quotes escaped, bad names dropped', () => {
+  const f = host.envFile({ A: 'say "hi"\\', 'BAD-NAME': 'x', EMPTY: '', B: '{"a":1}' });
+  assert.equal(f, 'A="say \\"hi\\"\\\\"\nB="{\\"a\\":1}"\n');
+});
+
+test('startScript: unit with restart on failure, not after SIGUSR1; key moved to a root-only file', () => {
+  const sha = 'a'.repeat(64);
+  const s = host.startScript('/home/runner/work/_temp/armo-sensor', sha);
+  assert.match(s, /D='\/home\/runner\/work\/_temp\/armo-sensor'/);
+  assert.match(s, new RegExp(`BINSHA='${sha}'`));
+  // No --collect on the agent unit: a failed unit keeps its exit status and restart count.
+  // A stop sends SIGUSR1 to the main process only and waits 5 s for the flush.
+  assert.match(s, /systemd-run --quiet --no-block --unit=armo-sensor -p Restart=on-failure -p RestartSec=1 -p RestartPreventExitStatus=SIGUSR1 -p KillMode=mixed -p KillSignal=SIGUSR1 -p TimeoutStopSec=5/);
+  // The package files are moved into a root-only staging folder, checked
+  // there (regular file, not a link), and only then get owner and mode.
+  assert.match(s, /S=\$\(mktemp -d \/usr\/sbin\/\.armo-stage\.XXXXXX\)/);
+  // The working folder is pinned to the real $D first; a moved folder is exit 4.
+  const pinAt = s.indexOf('cd -P -- "$D" 2>/dev/null && [ "$(pwd -P)" = "$D" ] || {');
+  const moveAt = s.indexOf('mv -fT "$f" "$S/$f"');
+  const checkAt = s.indexOf('if [ -L "$S/$f" ] || [ ! -f "$S/$f" ]');
+  const shaAt = s.indexOf('sha256sum -c --status');
+  const chownAt = s.indexOf('chown 0:0 "$S"/*');
+  assert.ok(pinAt > 0 && pinAt < moveAt && moveAt < checkAt && checkAt < shaAt && shaAt < chownAt, s);
+  assert.match(s, /exit 4; \}/);
+  // The package folder is pinned the same way.
+  assert.match(s, /cd -P -- pkg && \[ "\$\(pwd -P\)" = "\$D\/pkg" \]/);
+  // All six job-side files go through the staging folder.
+  assert.match(s, /for f in host-agent config.json ig-config.yaml key agent.env mirror.sh; do/);
+  // No root action names a path under $D: only pinned relative names.
+  assert.ok(!/(chown|chmod|mv|rm|install|cp)[^\n]*"\$D\//.test(s), s);
+  assert.match(s, /mv -fT "\$S\/host-agent" \/usr\/sbin\/host-agent/);
+  assert.match(s, /mv -fT "\$S\/key" \/run\/armo-key\/access-key/);
+  assert.match(s, /install -d -m 0700 \/run\/armo\/runner-sensor/);
+  assert.ok(s.indexOf('systemctl stop') < s.indexOf('rm -f /run/armo/runner-sensor/status.json'));
+  // The staging folder is cleaned on any exit, without rm -rf.
+  // ... and the trap turns set -e off and keeps the script's exit status.
+  assert.match(s, /trap 'rc=\$\?; set \+e; rm -f "\$S"\/\* 2>\/dev\/null; rmdir "\$S" 2>\/dev\/null; exit \$rc' EXIT/);
+  assert.ok(!s.includes('rm -rf "$S"'));
+  // A timeout (TERM), INT or HUP also exits through the EXIT trap.
+  assert.match(s, /trap 'exit 143' TERM; trap 'exit 130' INT; trap 'exit 129' HUP/);
+  assert.ok(s.indexOf("trap 'exit 143' TERM") < s.indexOf('for f in key agent.env mirror.sh'));
+  assert.match(s, /--unit=armo-sensor-mirror/);
+  assert.ok(!s.includes('test-key'));
+});
+
+test('endScript: a stop request (no restart), a 5 s wait, key and staging leftovers deleted', () => {
+  const s = host.endScript('/w', 5);
+  // A stop, not a kill: systemd never restarts a stopped unit.
+  assert.ok(!s.includes('systemctl kill'));
+  const stopAt = s.indexOf('systemctl stop --no-block armo-sensor 2>');
+  assert.ok(stopAt > 0);
+  // The wait counts a flushing (deactivating) unit as busy.
+  assert.match(s, /active\|activating\|deactivating\|reloading\) true/);
+  assert.match(s, /-lt 50/);
+  // The key and any staging folder a killed start left behind.
+  const rmAt = s.indexOf('rm -rf /run/armo-key /usr/sbin/.armo-stage.*');
+  assert.ok(rmAt > stopAt);
+  assert.ok(rmAt < s.indexOf('systemctl stop --no-block armo-sensor armo-sensor-mirror'));
+  // Work-folder copies go by relative name, only in the pinned real folder.
+  assert.match(s, /if cd -P -- "\$D" 2>\/dev\/null && \[ "\$\(pwd -P\)" = "\$D" \]; then rm -f key agent.env; fi/);
+});
+test('root writes into the work folder go through put (no write through a planted link)', () => {
+  const scripts = [host.startScript('/w'), host.mirrorScript(), host.endScript('/w', 5)];
+  for (const s of scripts) {
+    // put works inside a new root-only folder and only renames into $D.
+    assert.match(s, /cd -P -- "\$D" 2>\/dev\/null && \[ "\$\(pwd -P\)" = "\$D" \]/);
+    assert.match(s, /t=\$\(mktemp -d \.armo\.XXXXXX/);
+    assert.match(s, /cat > f && mv -fT f "\.\.\/\$1"/);
+    // No redirect, copy or touch into $D outside put.
+    const outside = s.replace(/put\(\) \([\s\S]*?\n\)/, '');
+    assert.ok(!/>\s*"\$D\//.test(outside), s);
+    assert.ok(!/cp -f [^\n]*"\$D\//.test(outside), s);
+  }
+  assert.match(host.mirrorScript(), /\| put unit.state/);
+  assert.match(host.endScript('/w', 5), /\| put end.result/);
+});
+
+test('writeWorkFiles: key and env 0600, never in the scripts', () => {
+  const dir = tmp();
+  host.writeWorkFiles(dir, { env: { A: '1' }, accessKey: 'secret-value' });
+  assert.equal(fs.statSync(path.join(dir, 'key')).mode & 0o777, 0o600);
+  assert.equal(fs.statSync(path.join(dir, 'agent.env')).mode & 0o777, 0o600);
+  assert.ok(!fs.readFileSync(path.join(dir, 'mirror.sh'), 'utf8').includes('secret-value'));
+});
+
+test('inspectSelf: the job image and the host path of the work folder', async () => {
+  const api = fakeEngine({
+    'GET /containers/abc': json(200, {
+      Config: { Image: 'node:22-alpine' },
+      Mounts: [
+        { Source: '/home/runner/work', Destination: '/__w' },
+        { Source: '/home/runner/work/_temp', Destination: '/__w/_temp' },
+      ],
+    }),
+  });
+  const r = await host.inspectSelf(api, 'abc', '/__w/_temp/armo-sensor', 1000);
+  assert.deepEqual(r, { ok: true, image: 'node:22-alpine', hostDir: '/home/runner/work/_temp/armo-sensor' });
+  const none = await host.inspectSelf(api, 'abc', '/elsewhere', 1000);
+  assert.equal(none.ok, false);
+});
+
+test('launcherBody: host nsenter through the host loader, root, privileged, host PID; any image', () => {
+  const b = host.launcherBody('gcr.io/distroless/base-debian12', '/home/runner/work/_temp/armo-sensor/start.sh', 'arm64', true);
+  assert.equal(b.User, '0:0');
+  assert.deepEqual(b.Entrypoint, ['/armo-host/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1']);
+  assert.deepEqual(b.Cmd.slice(0, 3), ['--library-path', '/armo-host/usr/lib/aarch64-linux-gnu', '/armo-host/usr/bin/nsenter']);
+  // The script runs through a wrapper that never passes on 126 or 127.
+  assert.deepEqual(b.Cmd.slice(-6, -3), ['--', '/bin/sh', '-c']);
+  assert.match(b.Cmd.at(-3), /-eq 126 \] \|\| \[ "\$s" -eq 127 \]; then exit 1/);
+  assert.deepEqual(b.Cmd.slice(-2), ['armo-host', '/home/runner/work/_temp/armo-sensor/start.sh']);
+  assert.equal(b.HostConfig.Privileged, true);
+  assert.equal(b.HostConfig.PidMode, 'host');
+  assert.deepEqual(b.HostConfig.Mounts, [{ Type: 'bind', Source: '/', Target: '/armo-host', ReadOnly: true }]);
+  const own = host.launcherBody('ubuntu:24.04', '/x/start.sh', 'x64', false);
+  assert.deepEqual(own.Entrypoint, ['nsenter']);
+  assert.equal(own.HostConfig.Mounts, undefined);
+});
+
+test('launcherRunner: falls back to the image nsenter only when the loader was not found', async () => {
+  let n = 0;
+  const api = fakeEngine({}, () => (++n === 1 ? 127 : true));
+  const r = host.launcherRunner(api, { image: 'i', hostDir: '/h/armo-sensor', workDir: '/w/armo-sensor', arch: 'x64' });
+  const ok = await r.runScript('/w/armo-sensor/start.sh', 5000);
+  assert.equal(ok.ok, true);
+  const creates = api.calls.filter((c) => c.path.startsWith('/containers/create'));
+  assert.equal(creates.length, 2);
+  assert.deepEqual(creates[0].opts.json.Cmd.slice(-1), ['/h/armo-sensor/start.sh']);
+  assert.deepEqual(creates[1].opts.json.Entrypoint, ['nsenter']);
+  const both = host.launcherRunner(fakeEngine({}, () => 127), { image: 'i', hostDir: '/h', workDir: '/w', arch: 'x64' });
+  const fail = await both.runScript('/w/start.sh', 5000);
+  assert.equal(fail.ok, false);
+  assert.match(fail.detail, /exit 127.*with the image's nsenter: exit 127/);
+});
+
+test('launcherRunner: prepare creates early; runScript of the same path only starts it', async () => {
+  const api = fakeEngine();
+  const r = host.launcherRunner(api, { image: 'i', hostDir: '/h', workDir: '/w', arch: 'x64' });
+  r.prepare('/w/start.sh', 5000);
+  await new Promise((resolve) => setImmediate(resolve));
+  const createsBefore = api.calls.filter((c) => c.path.startsWith('/containers/create')).length;
+  assert.equal(createsBefore, 1);
+  const ok = await r.runScript('/w/start.sh', 5000);
+  assert.equal(ok.ok, true);
+  assert.equal(api.calls.filter((c) => c.path.startsWith('/containers/create')).length, 1);
+  assert.equal(ok.attempts[0].way, 'host-nsenter');
+  assert.match(host.describeAttempt(ok.attempts[0]), /^host-nsenter \d+\.\d s ok \(delete/);
+});
+
+test('launcherRunner: a failed early create goes to the image nsenter; another path is not taken from prepare', async () => {
+  let creates = 0;
+  const api = fakeEngine({ 'POST /containers/create': () => (++creates === 1 ? json(500, { message: 'no' }) : json(201, { Id: 'x' })) });
+  const r = host.launcherRunner(api, { image: 'i', hostDir: '/h', workDir: '/w', arch: 'x64' });
+  r.prepare('/w/start.sh', 5000);
+  const ok = await r.runScript('/w/start.sh', 5000);
+  assert.equal(ok.ok, true);
+  assert.deepEqual(ok.attempts.map((a) => a.way), ['host-nsenter', 'image-nsenter']);
+  const api2 = fakeEngine();
+  const r2 = host.launcherRunner(api2, { image: 'i', hostDir: '/h', workDir: '/w', arch: 'x64' });
+  r2.prepare('/w/start.sh', 5000);
+  await r2.runScript('/w/end.sh', 5000);
+  const last = api2.calls.filter((c) => c.path.startsWith('/containers/create')).at(-1);
+  assert.equal(last.opts.json.Cmd.at(-1), '/h/end.sh');
+});
+
+test('launcherRunner: discard removes an early-created launcher', async () => {
+  const api = fakeEngine();
+  const r = host.launcherRunner(api, { image: 'i', hostDir: '/h', workDir: '/w', arch: 'x64' });
+  r.prepare('/w/start.sh', 5000);
+  await r.discard();
+  assert.ok(api.calls.at(-1).method === 'DELETE' && api.calls.at(-1).path.startsWith('/containers/armo-sensor-launch'));
+});
+
+test('startScript: no shell arithmetic after the units start; readStartTimes computes the parts', () => {
+  const s = host.startScript('/w');
+  assert.ok(!s.slice(s.indexOf('systemd-run')).includes('$(('));
+  const dir = tmp();
+  fs.writeFileSync(path.join(dir, 'start.times'), '1000 1005 1015 1021 1036\n');
+  assert.equal(host.readStartTimes(dir), 'stop-old 5 install 10 key 6 units 15');
+  fs.writeFileSync(path.join(dir, 'start.times'), '0 0 0 0 0\n');
+  assert.equal(host.readStartTimes(dir), undefined);
+});
+
+test('launcherRunner: a script that ran and failed is not run a second time', async () => {
+  const api = fakeEngine({}, () => false);
+  const r = host.launcherRunner(api, { image: 'i', hostDir: '/h', workDir: '/w', arch: 'x64' });
+  const fail = await r.runScript('/w/start.sh', 5000);
+  assert.equal(fail.ok, false);
+  assert.equal(api.calls.filter((c) => c.path.startsWith('/containers/create')).length, 1);
+});
+
+test('sudoRunner: sudo -n /bin/sh <script>', async () => {
+  const calls = [];
+  const exec = (cmd, args) => { calls.push([cmd, ...args]); return { status: 0 }; };
+  const r = host.sudoRunner(exec);
+  assert.equal(r.available().ok, true);
+  assert.equal((await r.runScript('/w/start.sh', 1000)).ok, true);
+  assert.deepEqual(calls[1], ['sudo', '-n', '/bin/sh', '/w/start.sh']);
+});
+
+test('waitReady: ready from the log line or the status file, only when the unit is active', async () => {
+  const a = tmp();
+  hostWrites(a);
+  assert.equal((await host.waitReady(a, { deadlineAt: Date.now() + 1000, pollMs: 1 })).ready, true);
+  const b = tmp();
+  hostWrites(b, { ready: 'none', status: { state: 'ready' }, restarts: 1 });
+  const rb = await host.waitReady(b, { deadlineAt: Date.now() + 1000, pollMs: 1 });
+  assert.deepEqual([rb.ready, rb.restarts], [true, 1]);
+  const c = tmp();
+  hostWrites(c, { ready: 'none', status: { state: 'error', error: 'probes-failed' } });
+  assert.equal((await host.waitReady(c, { deadlineAt: Date.now() + 1000, pollMs: 1 })).reason, 'probes-failed');
+});
+
+test('waitReady: a unit that was active and stopped is sensor-exited; nothing is start-timeout', async () => {
+  const dir = tmp();
+  hostWrites(dir, { ready: 'none' });
+  let flips = 0;
+  const fsx = {
+    readFileSync: (p, e) => {
+      if (p.endsWith('unit.state') && ++flips > 1) return 'ActiveState=failed\nNRestarts=0\nExecMainStatus=2\n';
+      return fs.readFileSync(p, e);
+    },
+    existsSync: fs.existsSync,
+  };
+  const r = await host.waitReady(dir, { deadlineAt: Date.now() + 1000, pollMs: 1 }, fsx);
+  assert.deepEqual([r.reason, r.exitCode], ['sensor-exited', 2]);
+  const empty = await host.waitReady(tmp(), { deadlineAt: Date.now() + 30, pollMs: 5 });
+  assert.equal(empty.reason, 'start-timeout');
+});
+
+test('waitReady: failed is final even if active was never seen; inactive after restarts too; deactivating is not', async () => {
+  const write = (dir, state, restarts) => fs.writeFileSync(path.join(dir, 'unit.state'), `ActiveState=${state}\nNRestarts=${restarts}\nExecMainStatus=1\n`);
+  const a = tmp();
+  write(a, 'failed', 5);
+  assert.deepEqual((await host.waitReady(a, { deadlineAt: Date.now() + 1000, pollMs: 1 })).reason, 'sensor-exited');
+  const b = tmp();
+  write(b, 'inactive', 2);
+  assert.deepEqual((await host.waitReady(b, { deadlineAt: Date.now() + 1000, pollMs: 1 })).reason, 'sensor-exited');
+  const c = tmp();
+  write(c, 'deactivating', 1);
+  assert.equal((await host.waitReady(c, { deadlineAt: Date.now() + 30, pollMs: 5 })).reason, 'start-timeout');
+});
+
+test('readUnitState: a reading without ActiveState is no reading; no restart time in the future', () => {
+  const dir = tmp();
+  fs.writeFileSync(path.join(dir, 'unit.state'), 'UptimeUs=100\nNowMs=5\n');
+  assert.equal(host.readUnitState(dir), undefined);
+  fs.writeFileSync(path.join(dir, 'unit.state'), 'ActiveState=active\nNRestarts=1\nExecMainStartTimestampMonotonic=500\nUptimeUs=100\nNowMs=1000\n');
+  assert.equal(host.readUnitState(dir).lastRestartAt, undefined);
+});
+
+test('readEndResult', () => {
+  const dir = tmp();
+  fs.writeFileSync(path.join(dir, 'end.result'), 'exited 12\n');
+  assert.deepEqual(host.readEndResult(dir), { exited: true, waitedMs: 1200 });
+  fs.writeFileSync(path.join(dir, 'end.result'), 'timeout\n');
+  assert.deepEqual(host.readEndResult(dir), { exited: false });
+});

@@ -1,0 +1,40 @@
+name: ci
+on:
+  pull_request:
+  push:
+    branches: [main]
+  # The sensor pin workflow starts this on its pull request branch: a pull
+  # request opened with github.token starts no pull_request workflow.
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  unit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+      - run: node --test 'test/**/*.test.js'
+  # The action with no credential must pass the job and start nothing
+  # (fail open, fork pull request case). Real sensor runs live in the
+  # private test repo, which holds the test builds of the agent.
+  no-credential:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - id: sensor
+        uses: ./
+      - name: Check that nothing started
+        env:
+          STATUS: ${{ steps.sensor.outputs.status }}
+          REASON: ${{ steps.sensor.outputs.reason }}
+        run: |
+          test "$STATUS" = "not-protected"
+          test "$REASON" = "no-credential"
+          # Not `! systemctl ...`: set -e ignores a negated command.
+          if systemctl is-active -q armo-sensor; then echo "the sensor unit runs" >&2; exit 1; fi
+          test ! -e /run/armo-key

@@ -1,0 +1,158 @@
+---
+type: reality
+status: active
+owner: armosec
+scope: repo
+origin_project: shared-designs-and-docs/projects/epics/github-runners-protection/action-design.md
+related_code:
+  - action.yml
+  - src/main.js
+  - src/post.js
+  - src/host.js
+  - src/package.js
+  - src/report.js
+  - src/docker.js
+  - src/identity.js
+---
+
+# armo-protection (the runner sensor action)
+
+## Purpose
+
+A user adds this action as the first step of a job on a GitHub-hosted Linux runner. It starts
+the ARMO host agent on the runner VM and tells ARMO that the step ran. It never fails the job.
+It follows the action design (`action-design.md` in the epic folder of the docs hub), the
+delivery decision of plan section 23.14 (one way: the binary, no sensor image), and the wire
+format of the sensor-backend contract, section 16.
+
+## What each step does
+
+| Step | File | What it does |
+|---|---|---|
+| Main | `src/main.js` (`runMain`) | Checks the inputs (an error names the missing value), the runner and `api-url`. Starts the package download. Sends "start attempted" (`launch`). Prepares the host start in parallel with the download. Starts the agent on the host as the systemd unit `armo-sensor`. Waits until it is ready and alive. One deadline covers all of it (`start-timeout`, default 45 s). Outputs `status` and `reason`, and a summary line |
+| Post | `src/post.js` (`runPost`) | Reads the unit state. Stops the unit: systemd sends the job-end signal (`SIGUSR1`) to the agent and never restarts a stopped unit. Waits up to 5 s for the last flush, then deletes the key folder and any staging folder that a killed start left behind. Sends the "job end report" (`report`), with `sensor.restarts` when the unit restarted. Warns in the job summary when the sensor did not run for the whole job or restarted |
+
+The post step runs with the default post condition, so it also runs when the job fails. The
+action is the first step, so its post step runs last. A watchdog ends the main step at its
+deadline plus 5 s and the post step at 20 s, with exit code 0.
+
+## One delivery way: the binary, as a systemd unit on the host
+
+`src/host.js` writes one start script (`startScript`) for both job types. It installs the
+binary and its two configuration files, moves the key and the agent's environment into
+`/run/armo-key` (root-only, 0400), and starts two units:
+
+| Unit | What |
+|---|---|
+| `armo-sensor` | The agent. `Restart=on-failure`, but not after the job-end signal (`RestartPreventExitStatus=SIGUSR1`). A stop sends `SIGUSR1` to the main process only (`KillMode=mixed`, `KillSignal=SIGUSR1`) and kills what is left after 5 s (`TimeoutStopSec=5`). Its only environment is the env file; its log is root-only |
+| `armo-sensor-mirror` | Copies the unit state (`systemctl show`), the agent's status file and a "log ready" marker into the work folder twice a second, so the action reads the same files on both job types |
+
+How the start script reaches the host:
+
+| Job | Way |
+|---|---|
+| Plain job | `sudo -n /bin/sh start.sh` (`sudoRunner`) |
+| `container:` job | The Docker socket launcher (`launcherRunner`): one container from the job's own image, as root, privileged, in the host PID namespace, with the host's root mounted read-only. It runs the host's own `nsenter` through the host's dynamic loader, then `sh start.sh` in the host's namespaces. So the job image needs no `sh` or `nsenter`. If that fails, it tries the image's own `nsenter` |
+
+Start-up time: the main step creates the launcher container while the package downloads
+(`prepare` in `launcherRunner`), and only starts it when the package is ready. The start script
+moves the binary into place (no copy), starts the units with `systemd-run --no-block`, and skips
+`systemctl stop` when no unit exists yet; it takes about 50 ms. The step logs one timing line
+(seconds from the step start per phase, and the start script's milliseconds per part) and, in a
+`container:` job, the launcher way with its Docker call times. Measured 2026-12-02: step start to
+ready 1.8 to 2.2 s on plain jobs and 2.8 to 3.7 s on `container:` jobs.
+
+Root writes into the work folder (the mirror files, `end.result`, `start.times`) go through the
+shell function `put`: a new root-owned folder inside the work folder, the file written there,
+then a rename over the name. So a link that job code plants in the folder is replaced, never
+written through. The start and end scripts first enter the real work folder (`cd -P`, then
+`pwd -P` must equal it) and use relative names only. The start script moves the six job-side
+files (the package files, the key, the env file and the mirror script) into a root-only staging
+folder under `/usr/sbin`, checks there that each is a regular file and that the binary's sha256
+equals the one the action computed while it unpacked it, and only then changes owner and mode
+and moves them into place. A failed check exits 3 (reason `binary-download-failed`); a moved
+work folder exits 4. In a `container:` job the
+launcher runs the host script through a small wrapper that never passes on exit codes 126 or 127,
+so those two codes always mean "the launcher could not run", and the fallback never runs a
+script twice.
+
+The work folder is `RUNNER_TEMP/armo-sensor`. In a `container:` job the action finds its host
+path from the Docker API (`inspectSelf`: the job container's mounts).
+
+## The package
+
+`src/package.js` downloads (or reads, for tests) the package, checks its sha256 and unpacks it
+in one stream, in Node: zstd (`.tar.zst`) or gzip. The job image needs no zstd or tar. Only
+regular files and folders unpack; a link, a device or a path outside the folder fails the start.
+The release pins the package per CPU type in `sensor-artifact.json` (`binary.<x64|arm64>`:
+`url`, `sha256`, `format`). Today it pins a test build that is a release asset of the private
+repo `armosec/github-hosted-runners-test`. A runner without a token for that repo gets HTTP 404,
+and the step reports `binary-download-failed`. The hosted tests pass the same package with the
+test-only input `sensor-package`. The manual workflow `update-sensor-pin` moves the pin to a
+public runner package release; it runs the unit tests and starts `ci.yml` on its pull request
+branch, because a pull request opened with `github.token` starts no `pull_request` workflow.
+
+## Liveness
+
+The agent's `ready` waits for its detection rules, at most 5 s. When the status file says
+`rulesLoaded: false` (the limit fired), the step warns and the summary notes that detection may
+be incomplete for the first seconds. "Ready" needs the unit active and the agent ready (status file `ready`, or for an agent without
+runner mode its log line `started open tracing`). The post step reads the unit again: an active
+unit is `running`, a stopped one is `exited` with its exit status. `NRestarts` above 0 gives a
+warning and `sensor.restarts` and `sensor.lastRestartAt` in the report (additive fields), and a
+job summary line with the count and the time. The agent raises no alert when it is killed, so a
+restart is the only sign of a kill on the runner. The time comes from the unit's
+`ExecMainStartTimestampMonotonic` (the current agent process start), which the mirror turns into
+wall-clock time.
+
+## The interface to the agent
+
+The env file holds only: `ARMO_RUNNER_MODE`, `ARMO_UNIT_ID`, `ARMO_CI` (the `ci` block as JSON),
+`ARMO_DELIVERY_MODE` (`binary`), `ARMO_SENSOR_REF`, `ARMO_ACTION_STARTED_AT`, `ARMO_KEY_FILE`,
+`ARMO_STARTUP_GRACE` (5 s, a safety limit: the agent is ready when its first process scan is
+done), and what the host agent reads today: `NODE_NAME`, `CUSTOMERGUID`, `API_URL`,
+`CONFIG_DIR`, `QUEUE_DIR`. The test-only input
+`key-in-env` also writes the key as `X_API_KEY`, for agent builds that cannot read the key file.
+
+## Messages
+
+Both messages go to `POST /cloud/v1/monitoredUnits` on the report receiver, found by service
+discovery of `api-url`. `api-url` must be an ARMO API host (`apiHostAllowed`) and the receiver
+an ARMO host, both over https, with no redirect. One try and one retry inside 10 seconds. HTTP
+401, 402 and 403 stop the action: the sensor does not start and nothing more is sent.
+
+## Start or skip
+
+| Case | Result |
+|---|---|
+| `account-id` and `access-key` both empty (a fork pull request, Dependabot) | Notice, nothing sent, `reason` `no-credential` |
+| One of them empty | Warning that names the empty input |
+| `api-url` not allowed | Warning that names the value. Nothing sent |
+| Not Linux, or `RUNNER_ENVIRONMENT` is not `github-hosted` | `skipped-unsupported`, a notice |
+| In a container without the Docker socket (the `ubuntu-slim` shape) | `skipped-unsupported`, a notice that says to move the job |
+| `enabled: false` | `skipped-disabled` |
+| No package pinned, a bad checksum, a broken package | `never-started`, `binary-download-failed` |
+| Plain job without `sudo -n` | `never-started`, `unknown` (the contract has no code for it; the warning says that passwordless sudo is missing) |
+| `container:` job: the Docker socket does not answer, or the launcher fails | `never-started`, `docker-missing`, with the launcher error |
+
+## Known limits
+
+- `sensor-artifact.json` pins the runner-mode test build of a private test repo. A private
+  release needs a token to download, so the hosted tests pass the same file with
+  `sensor-package` (checked against the pin). The production pin comes with the public sensor
+  artifact.
+- GitHub runs no JavaScript action in an Alpine job container on an arm64 runner, or in a
+  distroless job container. The step cannot run there; `continue-on-error` keeps the job green.
+- In a `container:` job the runner rewrites host paths in the saved step state into container
+  paths, so the post step asks the Docker API for the host path again (`inspectSelf`).
+- Job code with sudo, or with the Docker socket in a `container:` job, is root on the host. It
+  can read the key and stop the sensor. Use the limited agent key.
+
+## Tests
+
+`test/` (run with `node --test 'test/**/*.test.js'`): the package stream (zstd, gzip, checksum,
+links refused), the host scripts and the launcher body, the mirror reading, and the main and
+post steps for: plain job, `container:` job, no socket, launcher failure, no sudo, host start
+failure, no package, bad checksum, input checks, bad credential, no network, unsupported runner,
+disabled, start-up deadline, a restart, a sensor that stops, an agent that does not exit after
+the job-end signal.

@@ -1,0 +1,56 @@
+name: update-sensor-pin
+# Manual: points sensor-artifact.json at one public release of the runner
+# package (https://package-distribution.armosec.io/host-agent/runner/<tag>/)
+# and opens a pull request. The script downloads both packages and checks
+# their SHA-256 and layout with the action's own code before it writes the pin.
+# A person reviews and merges the pull request; the pin never moves by itself.
+# Needs the repository setting "Allow GitHub Actions to create and approve
+# pull requests". A pull request opened with github.token starts no
+# pull_request workflow, so this workflow runs the unit tests itself and then
+# starts ci.yml on the new branch (workflow_dispatch is allowed with the token).
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Agent release tag, for example v0.0.620
+        required: true
+permissions:
+  actions: write
+  contents: write
+  pull-requests: write
+jobs:
+  update:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+      - name: Check the packages and write the pin
+        env:
+          TAG: ${{ inputs.tag }}
+        run: node scripts/update-sensor-pin.js "$TAG"
+      - name: Unit tests with the new pin
+        run: node --test 'test/**/*.test.js'
+      - name: Open a pull request
+        env:
+          TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if git diff --quiet -- sensor-artifact.json; then
+            echo "sensor-artifact.json already pins $TAG"
+            exit 0
+          fi
+          # The run ID keeps a branch left from an earlier run from blocking the push.
+          branch="sensor-pin/$TAG-$GITHUB_RUN_ID"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$branch"
+          git add sensor-artifact.json
+          git commit -m "chore: pin the runner sensor package $TAG"
+          git push origin "$branch"
+          gh pr create --base "${GITHUB_REF_NAME}" --head "$branch" \
+            --title "chore: pin the runner sensor package $TAG" \
+            --body "Points sensor-artifact.json at the public runner package $TAG (both packages downloaded, SHA-256 and layout checked by scripts/update-sensor-pin.js). The unit tests passed in the pin workflow run; ci.yml was started on this branch by workflow_dispatch."
+          gh workflow run ci.yml --ref "$branch"

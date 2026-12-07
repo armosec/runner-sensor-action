@@ -20,7 +20,8 @@ test('startScript: unit with restart on failure, not after SIGUSR1; key moved to
   assert.match(s, /D='\/home\/runner\/work\/_temp\/armo-sensor'/);
   assert.match(s, new RegExp(`BINSHA='${sha}'`));
   // No --collect on the agent unit: a failed unit keeps its exit status and restart count.
-  assert.match(s, /systemd-run --quiet --no-block --unit=armo-sensor -p Restart=on-failure -p RestartSec=1 -p RestartPreventExitStatus=SIGUSR1 -p TimeoutStopSec=3/);
+  // A stop sends SIGUSR1 to the main process only and waits 5 s for the flush.
+  assert.match(s, /systemd-run --quiet --no-block --unit=armo-sensor -p Restart=on-failure -p RestartSec=1 -p RestartPreventExitStatus=SIGUSR1 -p KillMode=mixed -p KillSignal=SIGUSR1 -p TimeoutStopSec=5/);
   // The package files are moved into a root-only staging folder, checked
   // there (regular file, not a link), and only then get owner and mode.
   assert.match(s, /S=\$\(mktemp -d \/usr\/sbin\/\.armo-stage\.XXXXXX\)/);
@@ -46,18 +47,26 @@ test('startScript: unit with restart on failure, not after SIGUSR1; key moved to
   // ... and the trap turns set -e off and keeps the script's exit status.
   assert.match(s, /trap 'rc=\$\?; set \+e; rm -f "\$S"\/\* 2>\/dev\/null; rmdir "\$S" 2>\/dev\/null; exit \$rc' EXIT/);
   assert.ok(!s.includes('rm -rf "$S"'));
+  // A timeout (TERM), INT or HUP also exits through the EXIT trap.
+  assert.match(s, /trap 'exit 143' TERM; trap 'exit 130' INT; trap 'exit 129' HUP/);
+  assert.ok(s.indexOf("trap 'exit 143' TERM") < s.indexOf('for f in key agent.env mirror.sh'));
   assert.match(s, /--unit=armo-sensor-mirror/);
   assert.ok(!s.includes('test-key'));
 });
 
-test('endScript: SIGUSR1 to the main process, a 5 s wait, stop, key folder deleted', () => {
+test('endScript: a stop request (no restart), a 5 s wait, key and staging leftovers deleted', () => {
   const s = host.endScript('/w', 5);
-  assert.match(s, /systemctl kill --kill-whom=main -s SIGUSR1 armo-sensor/);
+  // A stop, not a kill: systemd never restarts a stopped unit.
+  assert.ok(!s.includes('systemctl kill'));
+  const stopAt = s.indexOf('systemctl stop --no-block armo-sensor 2>');
+  assert.ok(stopAt > 0);
+  // The wait counts a flushing (deactivating) unit as busy.
+  assert.match(s, /active\|activating\|deactivating\|reloading\) true/);
   assert.match(s, /-lt 50/);
-  assert.match(s, /rm -rf \/run\/armo-key/);
-  // The key goes before the (possibly slow) stop; work-folder copies go too.
-  assert.ok(s.indexOf('rm -rf /run/armo-key') < s.indexOf('systemctl stop'));
-  assert.match(s, /systemctl stop --no-block/);
+  // The key and any staging folder a killed start left behind.
+  const rmAt = s.indexOf('rm -rf /run/armo-key /usr/sbin/.armo-stage.*');
+  assert.ok(rmAt > stopAt);
+  assert.ok(rmAt < s.indexOf('systemctl stop --no-block armo-sensor armo-sensor-mirror'));
   // Work-folder copies go by relative name, only in the pinned real folder.
   assert.match(s, /if cd -P -- "\$D" 2>\/dev\/null && \[ "\$\(pwd -P\)" = "\$D" \]; then rm -f key agent.env; fi/);
 });

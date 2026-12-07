@@ -5,7 +5,9 @@ name: update-sensor-pin
 # their SHA-256 and layout with the action's own code before it writes the pin.
 # A person reviews and merges the pull request; the pin never moves by itself.
 # Needs the repository setting "Allow GitHub Actions to create and approve
-# pull requests".
+# pull requests". A pull request opened with github.token starts no
+# pull_request workflow, so this workflow runs the unit tests itself and then
+# starts ci.yml on the new branch (workflow_dispatch is allowed with the token).
 on:
   workflow_dispatch:
     inputs:
@@ -13,6 +15,7 @@ on:
         description: Agent release tag, for example v0.0.620
         required: true
 permissions:
+  actions: write
   contents: write
   pull-requests: write
 jobs:
@@ -28,6 +31,8 @@ jobs:
         env:
           TAG: ${{ inputs.tag }}
         run: node scripts/update-sensor-pin.js "$TAG"
+      - name: Unit tests with the new pin
+        run: node --test 'test/**/*.test.js'
       - name: Open a pull request
         env:
           TAG: ${{ inputs.tag }}
@@ -37,7 +42,8 @@ jobs:
             echo "sensor-artifact.json already pins $TAG"
             exit 0
           fi
-          branch="sensor-pin/$TAG"
+          # The run ID keeps a branch left from an earlier run from blocking the push.
+          branch="sensor-pin/$TAG-$GITHUB_RUN_ID"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git switch -c "$branch"
@@ -46,4 +52,5 @@ jobs:
           git push origin "$branch"
           gh pr create --base "${GITHUB_REF_NAME}" --head "$branch" \
             --title "chore: pin the runner sensor package $TAG" \
-            --body "Points sensor-artifact.json at the public runner package $TAG (both packages downloaded, SHA-256 and layout checked by scripts/update-sensor-pin.js)."
+            --body "Points sensor-artifact.json at the public runner package $TAG (both packages downloaded, SHA-256 and layout checked by scripts/update-sensor-pin.js). The unit tests passed in the pin workflow run; ci.yml was started on this branch by workflow_dispatch."
+          gh workflow run ci.yml --ref "$branch"

@@ -56,7 +56,8 @@ test('plain job: launch, package, sudo start, ready; post: job end, report runni
   assert.equal(p.sent, true);
   assert.ok(exec.calls.some((c) => String(c.args[2]).endsWith('end.sh')));
   const end = fs.readFileSync(path.join(workDir(env), 'end.sh'), 'utf8');
-  assert.match(end, /SIGUSR1/);
+  // The job end is a stop request; the unit turns it into SIGUSR1 (KillSignal).
+  assert.match(end, /systemctl stop --no-block armo-sensor 2>/);
   const rep = f.posts()[1].body.entries[0];
   assert.equal(rep.sensor.state, 'running');
   assert.equal(rep.sensor.restarts, undefined);

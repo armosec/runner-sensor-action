@@ -99,6 +99,9 @@ function startScript(hd, binSha) {
     // rmdir fails. So the trap turns it off and keeps the script's own status
     // (exit 3 or 4 must stay).
     `trap 'rc=$?; set +e; rm -f "$S"/* 2>/dev/null; rmdir "$S" 2>/dev/null; exit $rc' EXIT`,
+    // A timeout sends TERM (sudo passes it on): exit, so the EXIT trap still
+    // cleans $S. A SIGKILL skips all traps; the end script removes leftovers.
+    "trap 'exit 143' TERM; trap 'exit 130' INT; trap 'exit 129' HUP",
     '( cd -P -- pkg && [ "$(pwd -P)" = "$D/pkg" ] && for f in host-agent config.json ig-config.yaml; do mv -fT "$f" "$S/$f"; done ) || { echo "the package folder moved" >&2; exit 4; }',
     'for f in key agent.env mirror.sh; do mv -fT "$f" "$S/$f"; done',
     'for f in host-agent config.json ig-config.yaml key agent.env mirror.sh; do',
@@ -126,10 +129,13 @@ function startScript(hd, binSha) {
     't3=$(ms)',
     // Restart after a crash, not after the job-end signal (SIGUSR1). No
     // --collect: a failed unit stays loaded, so its exit status and restart
-    // count stay readable. A short stop timeout keeps the job end fast.
+    // count stay readable. The job end is a stop request: systemd sends
+    // SIGUSR1 to the main process only (KillMode=mixed), never restarts a
+    // stopped unit, and kills what is left after 5 s (the flush wait).
     // --no-block: do not wait for systemd's job queue.
     `systemd-run --quiet --no-block --unit=${UNIT} -p Restart=on-failure -p RestartSec=1 ` +
-      `-p RestartPreventExitStatus=SIGUSR1 -p TimeoutStopSec=3 -p UMask=0077 -p EnvironmentFile=${ENV_FILE} ` +
+      `-p RestartPreventExitStatus=SIGUSR1 -p KillMode=mixed -p KillSignal=SIGUSR1 -p TimeoutStopSec=5 ` +
+      `-p UMask=0077 -p EnvironmentFile=${ENV_FILE} ` +
       `-p StandardOutput=append:${LOG_FILE} -p StandardError=append:${LOG_FILE} /usr/sbin/host-agent`,
     `systemd-run --quiet --no-block --unit=${MIRROR_UNIT} --collect -p UMask=0022 /bin/sh ${RUN_DIR}/mirror.sh "$D"`,
     't4=$(ms)',
@@ -172,21 +178,25 @@ function mirrorScript() {
   ].join('\n');
 }
 
-// The end script: job-end signal, wait up to waitSec for the last flush,
-// delete the key (first, so a slow stop cannot keep it), stop both units.
-// Idempotent: it also runs after a start that failed half way.
+// The end script: a stop request (systemd sends the job-end signal SIGUSR1
+// and never restarts a stopped unit), a wait of up to waitSec for the last
+// flush, then the key and any staging folder of a killed start are deleted
+// and both units stopped. Idempotent: it also runs after a start that failed
+// half way.
 function endScript(hd, waitSec) {
   const tenths = Math.max(1, Math.round(waitSec * 10));
+  // Active, or still flushing after the stop request.
+  const busy = `case "$(systemctl is-active ${UNIT} 2>/dev/null)" in active|activating|deactivating|reloading) true ;; *) false ;; esac`;
   return [
     `D=${shq(hd)}`,
     PUT,
     // Relative names in the pinned work folder; a moved folder only skips this.
     `if ${PIN}; then rm -f key agent.env; fi`,
-    `systemctl kill --kill-whom=main -s SIGUSR1 ${UNIT} 2>/dev/null || true`,
+    `systemctl stop --no-block ${UNIT} 2>/dev/null || true`,
     'i=0',
-    `while systemctl is-active -q ${UNIT} && [ "$i" -lt ${tenths} ]; do sleep 0.1; i=$((i+1)); done`,
-    `if systemctl is-active -q ${UNIT}; then echo timeout | put end.result; else echo "exited $i" | put end.result; fi`,
-    `rm -rf ${KEY_DIR}`,
+    `while ${busy} && [ "$i" -lt ${tenths} ]; do sleep 0.1; i=$((i+1)); done`,
+    `if ${busy}; then echo timeout | put end.result; else echo "exited $i" | put end.result; fi`,
+    `rm -rf ${KEY_DIR} ${RUN_STAGE}.*`,
     `systemctl stop --no-block ${UNIT} ${MIRROR_UNIT} 2>/dev/null || true`,
     '',
   ].join('\n');

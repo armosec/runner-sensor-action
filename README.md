@@ -71,8 +71,6 @@ type. To move the pin, run the manual workflow `update-sensor-pin` with the agen
 downloads both packages, checks them with the action's own code, writes the pin and opens a pull
 request. The pin never moves by itself.
 
-Until that workflow runs once, `sensor-artifact.json` pins a test build in the private repo
-`armosec/github-hosted-runners-test`. A runner without a token for that repo gets HTTP 404, and
-the step reports `binary-download-failed`.
+The current pin is runner package v0.0.644.
 
 Details: [docs/features/runner-sensor-action.md](docs/features/runner-sensor-action.md).

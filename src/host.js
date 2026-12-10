@@ -157,12 +157,17 @@ function readStartTimes(dir, fsx) {
   }
 }
 
-// Copies the unit state, the status file and a "log ready" marker into $1,
-// twice a second. Root-owned copy under /run, so job steps cannot change it.
+// Copies the unit state, the status file and a "log ready" marker into $1.
+// Root-owned copy under /run, so job steps cannot change it. Every 0.1 s
+// during the start, so the action sees ready soon after the agent writes it;
+// twice a second once the status file holds a final state (ready or error)
+// or after MIRROR_FAST_ROUNDS rounds.
+const MIRROR_FAST_ROUNDS = 300;
 function mirrorScript() {
   return [
     'D="$1"',
     PUT,
+    'n=0',
     'while :; do',
     // ExecMainStartTimestampMonotonic: when the current agent process started
     // (after a restart: the restart time), in microseconds since boot.
@@ -172,7 +177,9 @@ function mirrorScript() {
       `{ printf '%s\\n' "$s"; echo "UptimeUs=$(awk '{printf "%.0f", $1*1000000}' /proc/uptime)"; echo "NowMs=$(date +%s%3N)"; } | put unit.state; fi`,
     `  if [ -f ${RUN_DIR}/status.json ]; then put status.json < ${RUN_DIR}/status.json; fi`,
     `  if [ ! -e "$D/log-ready" ] && grep -qF ${shq(READY_LINE)} ${LOG_FILE} 2>/dev/null; then : | put log-ready; fi`,
-    '  sleep 0.5',
+    `  if [ "$n" -lt ${MIRROR_FAST_ROUNDS} ]; then n=$((n+1)); ` +
+      `if grep -qE '"state": *"(ready|error)"' "$D/status.json" 2>/dev/null; then n=${MIRROR_FAST_ROUNDS}; fi; fi`,
+    `  if [ "$n" -lt ${MIRROR_FAST_ROUNDS} ]; then sleep 0.1; else sleep 0.5; fi`,
     'done',
     '',
   ].join('\n');
@@ -492,7 +499,8 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 async function waitReady(dir, { deadlineAt, pollMs }, fsx, nowFn) {
   const now = nowFn || Date.now;
   const start = now();
-  const poll = pollMs || 250;
+  // The mirror copies the files every 0.1 s during the start (mirrorScript).
+  const poll = pollMs || 100;
   let everActive = false;
   for (;;) {
     const unit = readUnitState(dir, fsx);

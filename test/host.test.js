@@ -86,6 +86,37 @@ test('root writes into the work folder go through put (no write through a plante
   assert.match(host.endScript('/w', 5), /\| put end.result/);
 });
 
+// Runs the mirror loop with stub systemctl and sleep; the stub sleep logs its
+// argument and stops the loop after `rounds` rounds. Returns the sleeps.
+function mirrorSleeps(statusJson, rounds) {
+  const { execFileSync } = require('node:child_process');
+  const d = fs.realpathSync(tmp());
+  const bin = fs.realpathSync(tmp());
+  const log = path.join(bin, 'sleeps');
+  if (statusJson !== undefined) fs.writeFileSync(path.join(d, 'status.json'), statusJson);
+  fs.writeFileSync(path.join(bin, 'systemctl'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  fs.writeFileSync(
+    path.join(bin, 'sleep'),
+    `#!/bin/sh\necho "$1" >> ${log}\n[ "$(wc -l < ${log})" -ge ${rounds} ] && kill $PPID\nexit 0\n`,
+    { mode: 0o755 },
+  );
+  const script = path.join(bin, 'mirror.sh');
+  fs.writeFileSync(script, host.mirrorScript());
+  try {
+    execFileSync('bash', [script, d], { env: { ...process.env, PATH: `${bin}:${process.env.PATH}` }, stdio: 'ignore' });
+  } catch (err) {
+    // The stub ends the loop with a signal.
+  }
+  return fs.readFileSync(log, 'utf8').trim().split('\n');
+}
+
+test('mirror: every 0.1 s during the start, every 0.5 s once the state is final', () => {
+  assert.deepEqual(mirrorSleeps(undefined, 3), ['0.1', '0.1', '0.1']);
+  assert.deepEqual(mirrorSleeps('{"state":"starting"}', 3), ['0.1', '0.1', '0.1']);
+  assert.deepEqual(mirrorSleeps('{"state":"ready","readyAt":"x"}', 2), ['0.5', '0.5']);
+  assert.deepEqual(mirrorSleeps('{"state": "error","error":"probes-failed"}', 2), ['0.5', '0.5']);
+});
+
 test('writeWorkFiles: key and env 0600, never in the scripts', () => {
   const dir = tmp();
   host.writeWorkFiles(dir, { env: { A: '1' }, accessKey: 'secret-value' });

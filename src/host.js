@@ -158,28 +158,39 @@ function readStartTimes(dir, fsx) {
 }
 
 // Copies the unit state, the status file and a "log ready" marker into $1.
-// Root-owned copy under /run, so job steps cannot change it. Every 0.1 s
-// during the start, so the action sees ready soon after the agent writes it;
-// twice a second once the status file holds a final state (ready or error)
-// or after MIRROR_FAST_ROUNDS rounds.
+// Root-owned copy under /run, so job steps cannot change it.
+// During the start (until the status file holds a final state, ready or
+// error, or for MIRROR_FAST_ROUNDS rounds) a round runs every 0.1 s, so the
+// action sees ready soon after the agent writes it. Such a round only checks
+// with the shell's own -nt test whether the status file changed, and copies
+// it if so: the agent starts on 2 vCPUs, and a full round forks about 8
+// processes. Every fifth round, and every round after the start (twice a
+// second), is a full round: the unit state and the "log ready" marker too.
 const MIRROR_FAST_ROUNDS = 300;
-function mirrorScript() {
+function mirrorScript(opts = {}) {
+  const runDir = opts.runDir || RUN_DIR;
+  const logFile = opts.logFile || LOG_FILE;
   return [
     'D="$1"',
     PUT,
     'n=0',
     'while :; do',
+    `  if [ "$n" -ge ${MIRROR_FAST_ROUNDS} ] || [ $((n % 5)) -eq 0 ]; then`,
     // ExecMainStartTimestampMonotonic: when the current agent process started
     // (after a restart: the restart time), in microseconds since boot.
     // Only a successful reading replaces unit.state: a failed systemctl call
     // must not look like a stopped unit.
-    `  if s=$(systemctl show ${UNIT} -p ActiveState -p SubState -p NRestarts -p MainPID -p ExecMainStatus -p ExecMainCode -p ExecMainStartTimestampMonotonic 2>/dev/null) && [ -n "$s" ]; then ` +
+    `    if s=$(systemctl show ${UNIT} -p ActiveState -p SubState -p NRestarts -p MainPID -p ExecMainStatus -p ExecMainCode -p ExecMainStartTimestampMonotonic 2>/dev/null) && [ -n "$s" ]; then ` +
       `{ printf '%s\\n' "$s"; echo "UptimeUs=$(awk '{printf "%.0f", $1*1000000}' /proc/uptime)"; echo "NowMs=$(date +%s%3N)"; } | put unit.state; fi`,
-    `  if [ -f ${RUN_DIR}/status.json ]; then put status.json < ${RUN_DIR}/status.json; fi`,
-    `  if [ ! -e "$D/log-ready" ] && grep -qF ${shq(READY_LINE)} ${LOG_FILE} 2>/dev/null; then : | put log-ready; fi`,
-    `  if [ "$n" -lt ${MIRROR_FAST_ROUNDS} ]; then n=$((n+1)); ` +
-      `if grep -qE '"state": *"(ready|error)"' "$D/status.json" 2>/dev/null; then n=${MIRROR_FAST_ROUNDS}; fi; fi`,
-    `  if [ "$n" -lt ${MIRROR_FAST_ROUNDS} ]; then sleep 0.1; else sleep 0.5; fi`,
+    `    if [ ! -e "$D/log-ready" ] && grep -qF ${shq(READY_LINE)} ${shq(logFile)} 2>/dev/null; then : | put log-ready; fi`,
+    '  fi',
+    // -nt is true when the copy is missing. The copy's time is the copy time,
+    // so an unchanged file is not copied again.
+    `  if [ -f ${shq(runDir + '/status.json')} ] && [ ${shq(runDir + '/status.json')} -nt "$D/status.json" ]; then`,
+    `    put status.json < ${shq(runDir + '/status.json')}`,
+    `    if [ "$n" -lt ${MIRROR_FAST_ROUNDS} ] && grep -qE '"state": *"(ready|error)"' "$D/status.json" 2>/dev/null; then n=${MIRROR_FAST_ROUNDS}; fi`,
+    '  fi',
+    `  if [ "$n" -lt ${MIRROR_FAST_ROUNDS} ]; then n=$((n+1)); sleep 0.1; else sleep 0.5; fi`,
     'done',
     '',
   ].join('\n');

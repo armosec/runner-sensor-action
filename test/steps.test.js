@@ -52,8 +52,22 @@ test('plain job: launch, package, sudo start, ready; post: job end, report runni
   assert.equal(readKv(env.GITHUB_OUTPUT).status, 'protected');
   assert.match(fs.readFileSync(env.GITHUB_STEP_SUMMARY, 'utf8'), /Monitored from /);
 
-  const p = await runPost({ env: postEnv(env), fetchImpl: f, exec });
+  const out = [];
+  const write = process.stdout.write;
+  process.stdout.write = (chunk) => { out.push(String(chunk)); return true; };
+  let p;
+  try {
+    p = await runPost({ env: postEnv(env), fetchImpl: f, exec });
+  } finally {
+    process.stdout.write = write;
+  }
   assert.equal(p.sent, true);
+  // The two post-step lines agree: the sensor exited at the job end, and the
+  // report line does not call it "running".
+  const log = out.join('');
+  assert.match(log, /sensor sent its last events and exited/);
+  assert.match(log, /job end report sent \(the sensor ran until the job end\)/);
+  assert.ok(!log.includes('sensor running'));
   assert.ok(exec.calls.some((c) => String(c.args[2]).endsWith('end.sh')));
   const end = fs.readFileSync(path.join(workDir(env), 'end.sh'), 'utf8');
   // The job end is a stop request; the unit turns it into SIGUSR1 (KillSignal).

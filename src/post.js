@@ -56,6 +56,17 @@ function sensorState(launch, savedReason, found) {
   return withRestarts({ state: 'never-started', reason: savedReason || 'unknown' });
 }
 
+// The report's sensor state describes the job, and the post step reads it
+// before the job-end stop. So "running" means "ran until the job end", not
+// "still runs": the log line must not say "running" after the sensor exited.
+const REPORT_WORDS = {
+  running: 'the sensor ran until the job end',
+  // Also a probe failure while the unit still ran: monitoring ended, the unit may not have.
+  exited: 'monitoring ended before the job end',
+  'never-started': 'the sensor did not start',
+  'not-launched': 'the sensor was not launched',
+};
+
 function summaryFor(s) {
   const lines = [];
   if (s.state === 'never-started') {
@@ -176,7 +187,7 @@ async function runPost(deps) {
   // The report keeps at least 3 s even when the job end was slow.
   const sendMs = Math.max(3000, Math.min(report.TOTAL_TIME_LIMIT_MS, deadlineAt - d.now()));
   const res = await report.send({ receiverUrl, customerGuid, accessKey, message: msg, fetchImpl: d.fetchImpl, timeLimitMs: sendMs });
-  if (res.ok) gh.info(`ARMO: job end report sent (sensor ${s.state}).`);
+  if (res.ok) gh.info(`ARMO: job end report sent (${REPORT_WORDS[s.state] || `sensor ${s.state}`}).`);
   else gh.warning(`ARMO: the job end report failed (${res.error}).`);
   return { sent: res.ok, sensor: s };
 }

@@ -85,10 +85,10 @@ path from the Docker API (`inspectSelf`: the job container's mounts).
 in one stream, in Node: zstd (`.tar.zst`) or gzip. The job image needs no zstd or tar. Only
 regular files and folders unpack; a link, a device or a path outside the folder fails the start.
 The release pins the package per CPU type in `sensor-artifact.json` (`binary.<x64|arm64>`:
-`url`, `sha256`, `format`). Today it pins a test build that is a release asset of the private
-repo `armosec/github-hosted-runners-test`. A runner without a token for that repo gets HTTP 404,
-and the step reports `binary-download-failed`. The hosted tests pass the same package with the
-test-only input `sensor-package`. The manual workflow `update-sensor-pin` moves the pin to a
+`url`, `sha256`, `format`). It pins runner package v0.0.644 from the public package host
+(`package-distribution.armosec.io/host-agent/runner/<tag>/`), so a runner needs no token to
+download it. The test-only input `sensor-package` still lets a test pass another package. The
+manual workflow `update-sensor-pin` moves the pin to a
 public runner package release; it runs the unit tests and starts `ci.yml` on its pull request
 branch, because a pull request opened with `github.token` starts no `pull_request` workflow.
 
@@ -137,10 +137,6 @@ an ARMO host, both over https, with no redirect. One try and one retry inside 10
 
 ## Known limits
 
-- `sensor-artifact.json` pins the runner-mode test build of a private test repo. A private
-  release needs a token to download, so the hosted tests pass the same file with
-  `sensor-package` (checked against the pin). The production pin comes with the public sensor
-  artifact.
 - GitHub runs no JavaScript action in an Alpine job container on an arm64 runner, or in a
   distroless job container. The step cannot run there; `continue-on-error` keeps the job green.
 - In a `container:` job the runner rewrites host paths in the saved step state into container

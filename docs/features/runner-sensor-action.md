@@ -65,7 +65,9 @@ ready 1.8 to 2.2 s on plain jobs and 2.8 to 3.7 s on `container:` jobs.
 Root writes into the work folder (the mirror files, `end.result`, `start.times`) go through the
 shell function `put`: a new root-owned folder inside the work folder, the file written there,
 then a rename over the name. So a link that job code plants in the folder is replaced, never
-written through. The start and end scripts first enter the real work folder (`cd -P`, then
+written through. The mirror also never reads a file in the work folder: it checks the state in
+the root-owned source, and it copies the status file when the source is newer than a marker under
+`/run` (not newer than the copy, whose time job code can change). The start and end scripts first enter the real work folder (`cd -P`, then
 `pwd -P` must equal it) and use relative names only. The start script moves the six job-side
 files (the package files, the key, the env file and the mirror script) into a root-only staging
 folder under `/usr/sbin`, checks there that each is a regular file and that the binary's sha256

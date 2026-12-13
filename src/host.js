@@ -125,7 +125,7 @@ function startScript(hd, binSha) {
     `mv -fT "$S/agent.env" ${ENV_FILE}`,
     `mv -fT "$S/mirror.sh" ${RUN_DIR}/mirror.sh`,
     'rmdir "$S"',
-    `rm -f ${RUN_DIR}/status.json ${LOG_FILE} unit.state status.json log-ready end.result`,
+    `rm -f ${RUN_DIR}/status.json ${RUN_DIR}/.status.mirrored ${LOG_FILE} unit.state status.json log-ready end.result`,
     't3=$(ms)',
     // Restart after a crash, not after the job-end signal (SIGUSR1). No
     // --collect: a failed unit stays loaded, so its exit status and restart
@@ -184,9 +184,13 @@ function mirrorScript(opts = {}) {
       `{ printf '%s\\n' "$s"; echo "UptimeUs=$(awk '{printf "%.0f", $1*1000000}' /proc/uptime)"; echo "NowMs=$(date +%s%3N)"; } | put unit.state; fi`,
     `    if [ ! -e "$D/log-ready" ] && grep -qF ${shq(READY_LINE)} ${shq(logFile)} 2>/dev/null; then : | put log-ready; fi`,
     '  fi',
-    // -nt is true when the copy is missing. The copy's time is the copy time,
-    // so an unchanged file is not copied again.
-    `  if [ -f ${shq(runDir + '/status.json')} ] && [ ${shq(runDir + '/status.json')} -nt "$D/status.json" ]; then`,
+    // Copy when the source is newer than a root-owned marker under the run
+    // folder, never than the copy: job steps control $D and could give the
+    // copy a future time to stop all later copies. -nt is true when the marker
+    // is missing. The marker takes the source's time before the copy, so a
+    // write during the copy is copied in the next round.
+    `  if [ -f ${shq(runDir + '/status.json')} ] && [ ${shq(runDir + '/status.json')} -nt ${shq(runDir + '/.status.mirrored')} ]; then`,
+    `    touch -r ${shq(runDir + '/status.json')} ${shq(runDir + '/.status.mirrored')}`,
     `    put status.json < ${shq(runDir + '/status.json')}`,
     // Read the root-owned source, never the copy: job steps control $D, so a
     // planted link or FIFO there must not be opened as root.

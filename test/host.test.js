@@ -88,9 +88,10 @@ test('root writes into the work folder go through put (no write through a plante
 
 // Runs the mirror loop with stub systemctl and sleep; the stub sleep logs its
 // argument and stops the loop after `rounds` rounds. Returns the sleeps.
-function mirrorSleeps(statusJson, rounds) {
+function mirrorSleeps(statusJson, rounds, prepareWorkDir) {
   const { execFileSync } = require('node:child_process');
   const d = fs.realpathSync(tmp());
+  if (prepareWorkDir) prepareWorkDir(d);
   const run = fs.realpathSync(tmp());
   const bin = fs.realpathSync(tmp());
   const log = path.join(bin, 'sleeps');
@@ -130,7 +131,17 @@ test('mirror: every 0.1 s during the start, every 0.5 s once the state is final'
 test('mirror: a fast round forks no systemctl; every fifth round is a full round', () => {
   const src = host.mirrorScript();
   assert.match(src, /if \[ "\$n" -ge 300 \] \|\| \[ \$\(\(n % 5\)\) -eq 0 \]; then\n {4}if s=\$\(systemctl show/);
-  assert.match(src, /status\.json' -nt "\$D\/status\.json" \]/);
+  assert.match(src, /status\.json' -nt '\/run\/armo\/runner-sensor\/\.status\.mirrored' \]/);
+});
+
+test('mirror: a planted future-time copy in the work folder does not stop the copy', () => {
+  const r = mirrorSleeps('{"state":"ready","readyAt":"x"}', 2, (d) => {
+    const p = path.join(d, 'status.json');
+    fs.writeFileSync(p, '{"state":"starting"}');
+    const future = new Date(Date.now() + 3600 * 1000);
+    fs.utimesSync(p, future, future);
+  });
+  assert.equal(r.copied, '{"state":"ready","readyAt":"x"}');
 });
 
 test('mirror: never opens a file in the work folder as root (a planted link or FIFO)', () => {

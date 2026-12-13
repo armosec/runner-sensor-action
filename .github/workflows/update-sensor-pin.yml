@@ -7,7 +7,8 @@ name: update-sensor-pin
 # Needs the repository setting "Allow GitHub Actions to create and approve
 # pull requests". A pull request opened with github.token starts no
 # pull_request workflow, so this workflow runs the unit tests itself and then
-# starts ci.yml on the new branch (workflow_dispatch is allowed with the token).
+# starts ci.yml and release-gate.yml on the new branch (workflow_dispatch is
+# allowed with the token).
 on:
   workflow_dispatch:
     inputs:
@@ -52,5 +53,6 @@ jobs:
           git push origin "$branch"
           gh pr create --base "${GITHUB_REF_NAME}" --head "$branch" \
             --title "chore: pin the runner sensor package $TAG" \
-            --body "Points sensor-artifact.json at the public runner package $TAG (both packages downloaded, SHA-256 and layout checked by scripts/update-sensor-pin.js). The unit tests passed in the pin workflow run; ci.yml was started on this branch by workflow_dispatch."
+            --body "Points sensor-artifact.json at the public runner package $TAG (both packages downloaded, SHA-256 and layout checked by scripts/update-sensor-pin.js). The unit tests passed in the pin workflow run; ci.yml and release-gate.yml were started on this branch by workflow_dispatch."
           gh workflow run ci.yml --ref "$branch"
+          gh workflow run release-gate.yml --ref "$branch" -f tag="$TAG"

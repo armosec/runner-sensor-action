@@ -26,15 +26,16 @@ jobs:
     name: release-gate
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    env:
-      GH_TOKEN: ${{ secrets.GATE_TOKEN }}
-      TEST_REPO: armosec/github-hosted-runners-test
-      TAG: ${{ inputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - name: Start the coverage gate with the new sensor
+        # The token is visible to this step only, not to the checkout step.
+        env:
+          GH_TOKEN: ${{ secrets.GATE_TOKEN }}
+          TEST_REPO: armosec/github-hosted-runners-test
+          TAG: ${{ inputs.tag }}
         run: |
           [ -n "$GH_TOKEN" ] || { echo "the secret GATE_TOKEN is not set" >&2; exit 1; }
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "bad tag $TAG" >&2; exit 1; }

@@ -89,8 +89,12 @@ The release pins the package per CPU type in `sensor-artifact.json` (`binary.<x6
 (`package-distribution.armosec.io/host-agent/runner/<tag>/`), so a runner needs no token to
 download it. The test-only input `sensor-package` still lets a test pass another package. The
 manual workflow `update-sensor-pin` moves the pin to a
-public runner package release; it runs the unit tests and starts `ci.yml` on its pull request
-branch, because a pull request opened with `github.token` starts no `pull_request` workflow.
+public runner package release; it runs the unit tests and starts `ci.yml` and `release-gate.yml`
+on its pull request branch, because a pull request opened with `github.token` starts no
+`pull_request` workflow. The release gate starts the coverage gate of
+`armosec/github-hosted-runners-test` with the new package and fails when any of the five runner
+labels is not protected. It needs the secret `GATE_TOKEN` (Actions read and write on the test
+repository only) and the coverage gate on the test repository's default branch.
 
 ## Liveness
 

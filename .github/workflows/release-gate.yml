@@ -1,0 +1,48 @@
+# Release gate (SUB-10408). A gate on the pull request that changes the pinned sensor: it starts the
+# coverage gate of armosec/github-hosted-runners-test with the new public runner package and fails
+# when any of the five runner labels is not "protected".
+#
+# Start: update-sensor-pin.yml opens the pin pull request with github.token, which starts no
+# pull_request workflow, so it starts this workflow on the pin branch with workflow_dispatch. A run
+# started on the branch is a check on the branch head commit, so "release-gate / gate" shows on the
+# pull request. A new push to the pin branch after the dispatch leaves the check missing on the new
+# head commit: dispatch it again.
+#
+# Needs (admin): the secret GATE_TOKEN, a fine-grained token (or GitHub App token) for the repository
+# armosec/github-hosted-runners-test only, with Actions: read and write; and "release-gate / gate" as
+# a required check on main. Works only after the coverage gate is on the test repo's default branch.
+name: release-gate
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Runner package release of the pin, for example v0.0.620
+        required: true
+permissions:
+  contents: read
+jobs:
+  gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ secrets.GATE_TOKEN }}
+      TEST_REPO: armosec/github-hosted-runners-test
+      TAG: ${{ inputs.tag }}
+    steps:
+      - name: Start the coverage gate with the new sensor
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "bad tag $TAG" >&2; exit 1; }
+          # The run name carries a token that is unique to this run, so the right run is found.
+          token="pin-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          gh workflow run coverage-gate.yml --repo "$TEST_REPO" --ref main -f agent_tag="$TAG" -f reason="$token"
+          id=""
+          for _ in $(seq 1 30); do
+            id=$(gh run list --repo "$TEST_REPO" --workflow coverage-gate.yml --event workflow_dispatch --limit 20 \
+                   --json databaseId,displayTitle --jq ".[] | select(.displayTitle | contains(\"$token\")) | .databaseId" | head -1)
+            [ -n "$id" ] && break
+            sleep 5
+          done
+          [ -n "$id" ] || { echo "the gate run did not start" >&2; exit 1; }
+          echo "Coverage gate run: https://github.com/$TEST_REPO/actions/runs/$id" | tee -a "$GITHUB_STEP_SUMMARY"
+          # --exit-status: the run fails when any label is not protected.
+          gh run watch "$id" --repo "$TEST_REPO" --exit-status --interval 30

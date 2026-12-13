@@ -93,8 +93,10 @@ public runner package release; it runs the unit tests and starts `ci.yml` and `r
 on its pull request branch, because a pull request opened with `github.token` starts no
 `pull_request` workflow. The release gate starts the coverage gate of
 `armosec/github-hosted-runners-test` with the new package and fails when any of the five runner
-labels is not protected. It needs the secret `GATE_TOKEN` (Actions read and write on the test
-repository only) and the coverage gate on the test repository's default branch.
+labels is not protected. It fails too when its tag is not the tag that `sensor-artifact.json`
+pins on that commit. It needs the secret `GATE_TOKEN` (Actions read and write on the test
+repository only), the required check `release-gate` on main, and the coverage gate on the test
+repository's default branch.
 
 ## Liveness
 

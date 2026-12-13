@@ -4,13 +4,14 @@
 #
 # Start: update-sensor-pin.yml opens the pin pull request with github.token, which starts no
 # pull_request workflow, so it starts this workflow on the pin branch with workflow_dispatch. A run
-# started on the branch is a check on the branch head commit, so "release-gate / gate" shows on the
-# pull request. A new push to the pin branch after the dispatch leaves the check missing on the new
+# started on the branch is a check on the branch head commit, so the check "release-gate" shows on
+# the pull request. The gate reads the tag from sensor-artifact.json on the branch and fails when the
+# input tag is a different one, so a dispatch with another tag cannot pass for this pin. A new push to the pin branch after the dispatch leaves the check missing on the new
 # head commit: dispatch it again.
 #
 # Needs (admin): the secret GATE_TOKEN, a fine-grained token (or GitHub App token) for the repository
-# armosec/github-hosted-runners-test only, with Actions: read and write; and "release-gate / gate" as
-# a required check on main. Works only after the coverage gate is on the test repo's default branch.
+# armosec/github-hosted-runners-test only, with Actions: read and write; and the check "release-gate"
+# (the job name) as a required check on main. Works only after the coverage gate is on the test repo's default branch.
 name: release-gate
 on:
   workflow_dispatch:
@@ -22,6 +23,7 @@ permissions:
   contents: read
 jobs:
   gate:
+    name: release-gate
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -29,9 +31,18 @@ jobs:
       TEST_REPO: armosec/github-hosted-runners-test
       TAG: ${{ inputs.tag }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Start the coverage gate with the new sensor
         run: |
+          [ -n "$GH_TOKEN" ] || { echo "the secret GATE_TOKEN is not set" >&2; exit 1; }
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "bad tag $TAG" >&2; exit 1; }
+          # The gate must test the package that this commit pins, on both CPU types.
+          for arch in x64 arm64; do
+            pinned=$(jq -r ".binary.$arch.url" sensor-artifact.json | sed -n 's#.*/runner/\(v[0-9.]*\)/.*#\1#p')
+            [ "$pinned" = "$TAG" ] || { echo "sensor-artifact.json pins '$pinned' for $arch, not $TAG" >&2; exit 1; }
+          done
           # The run name carries a token that is unique to this run, so the right run is found.
           token="pin-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           gh workflow run coverage-gate.yml --repo "$TEST_REPO" --ref main -f agent_tag="$TAG" -f reason="$token"

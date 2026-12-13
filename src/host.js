@@ -188,12 +188,13 @@ function mirrorScript(opts = {}) {
     // folder, never than the copy: job steps control $D and could give the
     // copy a future time to stop all later copies. The missing marker needs
     // its own test: in dash (/bin/sh on Ubuntu) -nt is false when a file is
-    // missing. The marker takes the source's time before the copy, so a
-    // write during the copy is copied in the next round, unless it gets the
-    // same file time (the kernel's file clock steps every few ms; the agent
-    // writes starting and ready seconds apart).
+    // missing. The marker is written (time: now) before the copy, so a write
+    // during the copy is copied in the next round, unless it gets the same
+    // file time (the kernel's file clock steps every few ms; the agent
+    // writes starting and ready seconds apart). A plain write, not touch -r:
+    // setting a file time explicitly raises the agent's touch alert.
     `  if [ -f ${shq(runDir + '/status.json')} ] && { [ ! -e ${shq(runDir + '/.status.mirrored')} ] || [ ${shq(runDir + '/status.json')} -nt ${shq(runDir + '/.status.mirrored')} ]; }; then`,
-    `    touch -r ${shq(runDir + '/status.json')} ${shq(runDir + '/.status.mirrored')}`,
+    `    : > ${shq(runDir + '/.status.mirrored')}`,
     `    put status.json < ${shq(runDir + '/status.json')}`,
     // Read the root-owned source, never the copy: job steps control $D, so a
     // planted link or FIFO there must not be opened as root.

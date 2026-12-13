@@ -147,6 +147,39 @@ test('mirror: a planted future-time copy in the work folder does not stop the co
   assert.equal(r.copied, '{"state":"ready","readyAt":"x"}');
 });
 
+test('mirror and start scripts never set a file time (the agent alerts on touch)', () => {
+  for (const src of [host.mirrorScript(), host.startScript('/w'), host.endScript('/w', 5)]) {
+    assert.ok(!/\btouch\b/.test(src), src);
+  }
+});
+
+test('mirror: a status written after the first copy is copied too', () => {
+  const { execFileSync } = require('node:child_process');
+  const d = fs.realpathSync(tmp());
+  const run = fs.realpathSync(tmp());
+  const bin = fs.realpathSync(tmp());
+  fs.writeFileSync(path.join(run, 'status.json'), '{"state":"starting"}');
+  fs.writeFileSync(path.join(bin, 'systemctl'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  // The stub sleep writes ready after the first round and ends the loop after the third.
+  const log = path.join(bin, 'sleeps');
+  fs.writeFileSync(
+    path.join(bin, 'sleep'),
+    `#!/bin/sh\necho x >> ${log}\nn=$(wc -l < ${log})\n` +
+      `[ "$n" -eq 1 ] && { /bin/sleep 0.02; printf '{"state":"ready"}' > ${run}/status.json; }\n` +
+      `[ "$n" -ge 3 ] && kill $PPID\nexit 0\n`,
+    { mode: 0o755 },
+  );
+  const script = path.join(bin, 'mirror.sh');
+  fs.writeFileSync(script, host.mirrorScript({ runDir: run, logFile: path.join(run, 'agent.log') }));
+  const sh = fs.existsSync('/usr/bin/dash') ? '/usr/bin/dash' : '/bin/sh';
+  try {
+    execFileSync(sh, [script, d], { env: { ...process.env, PATH: `${bin}:${process.env.PATH}` }, stdio: 'ignore', timeout: 10000 });
+  } catch (err) {
+    // The stub ends the loop with a signal.
+  }
+  assert.equal(fs.readFileSync(path.join(d, 'status.json'), 'utf8'), '{"state":"ready"}');
+});
+
 test('mirror: never opens a file in the work folder as root (a planted link or FIFO)', () => {
   const src = host.mirrorScript();
   // Only test -e / -nt (a stat) may name "$D/..."; no read of it.

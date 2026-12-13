@@ -105,7 +105,8 @@ function mirrorSleeps(statusJson, rounds, prepareWorkDir) {
   const script = path.join(bin, 'mirror.sh');
   fs.writeFileSync(script, host.mirrorScript({ runDir: run, logFile: path.join(run, 'agent.log') }));
   try {
-    execFileSync('bash', [script, d], {
+    // /bin/sh, as in production (dash on Ubuntu): bash differs in test -nt.
+    execFileSync('/bin/sh', [script, d], {
       env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
       stdio: 'ignore',
       timeout: 10000,
@@ -131,7 +132,7 @@ test('mirror: every 0.1 s during the start, every 0.5 s once the state is final'
 test('mirror: a fast round forks no systemctl; every fifth round is a full round', () => {
   const src = host.mirrorScript();
   assert.match(src, /if \[ "\$n" -ge 300 \] \|\| \[ \$\(\(n % 5\)\) -eq 0 \]; then\n {4}if s=\$\(systemctl show/);
-  assert.match(src, /status\.json' -nt '\/run\/armo\/runner-sensor\/\.status\.mirrored' \]/);
+  assert.match(src, /\[ ! -e '\/run\/armo\/runner-sensor\/\.status\.mirrored' \] \|\| \[ '\/run\/armo\/runner-sensor\/status\.json' -nt '\/run\/armo\/runner-sensor\/\.status\.mirrored' \]/);
 });
 
 test('mirror: a planted future-time copy in the work folder does not stop the copy', () => {

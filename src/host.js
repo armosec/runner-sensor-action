@@ -186,10 +186,11 @@ function mirrorScript(opts = {}) {
     '  fi',
     // Copy when the source is newer than a root-owned marker under the run
     // folder, never than the copy: job steps control $D and could give the
-    // copy a future time to stop all later copies. -nt is true when the marker
-    // is missing. The marker takes the source's time before the copy, so a
+    // copy a future time to stop all later copies. The missing marker needs
+    // its own test: in dash (/bin/sh on Ubuntu) -nt is false when a file is
+    // missing. The marker takes the source's time before the copy, so a
     // write during the copy is copied in the next round.
-    `  if [ -f ${shq(runDir + '/status.json')} ] && [ ${shq(runDir + '/status.json')} -nt ${shq(runDir + '/.status.mirrored')} ]; then`,
+    `  if [ -f ${shq(runDir + '/status.json')} ] && { [ ! -e ${shq(runDir + '/.status.mirrored')} ] || [ ${shq(runDir + '/status.json')} -nt ${shq(runDir + '/.status.mirrored')} ]; }; then`,
     `    touch -r ${shq(runDir + '/status.json')} ${shq(runDir + '/.status.mirrored')}`,
     `    put status.json < ${shq(runDir + '/status.json')}`,
     // Read the root-owned source, never the copy: job steps control $D, so a

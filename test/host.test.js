@@ -133,6 +133,13 @@ test('mirror: a fast round forks no systemctl; every fifth round is a full round
   assert.match(src, /status\.json' -nt "\$D\/status\.json" \]/);
 });
 
+test('mirror: never opens a file in the work folder as root (a planted link or FIFO)', () => {
+  const src = host.mirrorScript();
+  // Only test -e / -nt (a stat) may name "$D/..."; no read of it.
+  assert.ok(!/(grep|cat|head|<)[^\n]*"\$D\//.test(src), src);
+  assert.match(src, /grep -qE [^\n]* '\/run\/[^']*\/status\.json' 2>\/dev\/null/);
+});
+
 test('writeWorkFiles: key and env 0600, never in the scripts', () => {
   const dir = tmp();
   host.writeWorkFiles(dir, { env: { A: '1' }, accessKey: 'secret-value' });

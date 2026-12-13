@@ -188,7 +188,9 @@ function mirrorScript(opts = {}) {
     // so an unchanged file is not copied again.
     `  if [ -f ${shq(runDir + '/status.json')} ] && [ ${shq(runDir + '/status.json')} -nt "$D/status.json" ]; then`,
     `    put status.json < ${shq(runDir + '/status.json')}`,
-    `    if [ "$n" -lt ${MIRROR_FAST_ROUNDS} ] && grep -qE '"state": *"(ready|error)"' "$D/status.json" 2>/dev/null; then n=${MIRROR_FAST_ROUNDS}; fi`,
+    // Read the root-owned source, never the copy: job steps control $D, so a
+    // planted link or FIFO there must not be opened as root.
+    `    if [ "$n" -lt ${MIRROR_FAST_ROUNDS} ] && grep -qE '"state": *"(ready|error)"' ${shq(runDir + '/status.json')} 2>/dev/null; then n=${MIRROR_FAST_ROUNDS}; fi`,
     '  fi',
     `  if [ "$n" -lt ${MIRROR_FAST_ROUNDS} ]; then n=$((n+1)); sleep 0.1; else sleep 0.5; fi`,
     'done',

@@ -60,7 +60,7 @@ function outcome(env, status, reason) {
 const SIGNAL_ORDER = ['exec', 'open', 'connect', 'dns'];
 function missingSignals(status) {
   const s = status && status.signals;
-  if (!s || typeof s !== 'object') return [];
+  if (!s || typeof s !== 'object' || Array.isArray(s)) return [];
   const keys = [...SIGNAL_ORDER, ...Object.keys(s).filter((k) => !SIGNAL_ORDER.includes(k)).sort()];
   return keys.filter((k) => k in s && s[k] !== 'ok');
 }

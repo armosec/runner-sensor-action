@@ -105,8 +105,10 @@ function mirrorSleeps(statusJson, rounds, prepareWorkDir) {
   const script = path.join(bin, 'mirror.sh');
   fs.writeFileSync(script, host.mirrorScript({ runDir: run, logFile: path.join(run, 'agent.log') }));
   try {
-    // /bin/sh, as in production (dash on Ubuntu): bash differs in test -nt.
-    execFileSync('/bin/sh', [script, d], {
+    // dash, as /bin/sh in production on Ubuntu: bash differs in test -nt
+    // (true when the marker is missing). /bin/sh where dash is not installed.
+    const sh = fs.existsSync('/usr/bin/dash') ? '/usr/bin/dash' : '/bin/sh';
+    execFileSync(sh, [script, d], {
       env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
       stdio: 'ignore',
       timeout: 10000,

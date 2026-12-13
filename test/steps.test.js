@@ -144,6 +144,7 @@ test('missingSignals: report order, unknown signals last, non-ok counts as missi
   const { missingSignals } = require('../src/main');
   assert.deepEqual(missingSignals(undefined), []);
   assert.deepEqual(missingSignals({ state: 'ready' }), []);
+  assert.deepEqual(missingSignals({ signals: ['dns'] }), []);
   assert.deepEqual(missingSignals({ signals: { dns: 'missing', exec: 'missing', open: 'ok' } }), ['exec', 'dns']);
   assert.deepEqual(missingSignals({ signals: { zeta: 'degraded', exec: 'ok' } }), ['zeta']);
 });

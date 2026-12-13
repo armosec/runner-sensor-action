@@ -106,6 +106,48 @@ test('rules not loaded at ready (rulesLoaded false): warning and a summary note'
   assert.ok(!fs.readFileSync(env2.GITHUB_STEP_SUMMARY, 'utf8').includes('late'));
 });
 
+test('a missing signal gives partially-protected, never protected', async () => {
+  const env = pkgEnv();
+  const signals = { exec: 'ok', open: 'missing', connect: 'ok', dns: 'missing' };
+  const exec = fakeExec({ onScript: (p) => { if (p.endsWith('start.sh')) hostWrites(workDir(env), { ready: 'none', status: { state: 'ready', signals } }); } });
+  const written = [];
+  const orig = process.stdout.write;
+  process.stdout.write = (c) => { written.push(String(c)); return true; };
+  let r;
+  try {
+    r = await runMain(deps(env, fakeFetch([200]), { exec }));
+  } finally {
+    process.stdout.write = orig;
+  }
+  const out = { text: () => written.join('') };
+  assert.equal(r.ready, true);
+  const o = readKv(env.GITHUB_OUTPUT);
+  assert.equal(o.status, 'partially-protected');
+  assert.equal(o.reason, 'signals-missing');
+  assert.equal(o['missing-signals'], 'open, dns');
+  assert.match(fs.readFileSync(env.GITHUB_STEP_SUMMARY, 'utf8'), /Partially monitored .*open, dns signals do not work/);
+  assert.match(out.text(), /::warning title=ARMO sensor::ARMO: the sensor runs, but these signals do not work: open, dns\./);
+});
+
+test('all signals ok, or an agent without signals: protected', async () => {
+  for (const status of [{ state: 'ready', signals: { exec: 'ok', open: 'ok', connect: 'ok', dns: 'ok' } }, { state: 'ready' }]) {
+    const env = pkgEnv();
+    const exec = fakeExec({ onScript: (p) => { if (p.endsWith('start.sh')) hostWrites(workDir(env), { ready: 'none', status }); } });
+    await runMain(deps(env, fakeFetch([200]), { exec }));
+    const o = readKv(env.GITHUB_OUTPUT);
+    assert.equal(o.status, 'protected');
+    assert.equal(o['missing-signals'], undefined);
+  }
+});
+
+test('missingSignals: report order, unknown signals last, non-ok counts as missing', () => {
+  const { missingSignals } = require('../src/main');
+  assert.deepEqual(missingSignals(undefined), []);
+  assert.deepEqual(missingSignals({ state: 'ready' }), []);
+  assert.deepEqual(missingSignals({ signals: { dns: 'missing', exec: 'missing', open: 'ok' } }), ['exec', 'dns']);
+  assert.deepEqual(missingSignals({ signals: { zeta: 'degraded', exec: 'ok' } }), ['zeta']);
+});
+
 test('a restart is reported: warning in main, restarts in the report and the summary', async () => {
   const env = pkgEnv();
   const f = fakeFetch([200]);

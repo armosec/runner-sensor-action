@@ -55,6 +55,16 @@ function outcome(env, status, reason) {
   if (reason) gh.setOutput('reason', reason, env);
 }
 
+// The signals that the agent's status file marks as not "ok", in report
+// order. An agent that writes no signals (older than this field): none.
+const SIGNAL_ORDER = ['exec', 'open', 'connect', 'dns'];
+function missingSignals(status) {
+  const s = status && status.signals;
+  if (!s || typeof s !== 'object') return [];
+  const keys = [...SIGNAL_ORDER, ...Object.keys(s).filter((k) => !SIGNAL_ORDER.includes(k)).sort()];
+  return keys.filter((k) => k in s && s[k] !== 'ok');
+}
+
 function workDirOf(env) {
   return path.join(env.RUNNER_TEMP || os.tmpdir(), 'armo-sensor');
 }
@@ -323,6 +333,17 @@ async function runMain(deps) {
     // and runs with the rules it has (it keeps fetching them).
     const rulesLate = ready.status && ready.status.rulesLoaded === false;
     if (rulesLate) gh.warning('ARMO: the sensor started before its detection rules arrived. Detection may be incomplete for the first seconds of the job.');
+    // The agent's self-test result. A missing signal is a gap in the
+    // protection: never report it as "protected".
+    const missing = missingSignals(ready.status);
+    if (missing.length > 0) {
+      const list = missing.join(', ');
+      gh.warning(`ARMO: the sensor runs, but these signals do not work: ${list}. Attacks seen only through them are not detected in this job.`);
+      gh.addSummary(`### ARMO protection\n\n:warning: Partially monitored from ${at}: the ${list} signal${missing.length > 1 ? 's do' : ' does'} not work.${rulesLate ? ' The detection rules arrived late: detection may be incomplete for the first seconds.' : ''}\n`, env);
+      outcome(env, 'partially-protected', 'signals-missing');
+      gh.setOutput('missing-signals', list, env);
+      return { launch: 'starting', started: true, ready: true };
+    }
     gh.addSummary(`### ARMO protection\n\nMonitored from ${at}.${rulesLate ? ' The detection rules arrived late: detection may be incomplete for the first seconds.' : ''}\n`, env);
     outcome(env, 'protected');
     return { launch: 'starting', started: true, ready: true };
@@ -341,7 +362,7 @@ async function runMain(deps) {
   return { launch: 'starting', started: false, reason: ready.reason };
 }
 
-module.exports = { runMain, startTimeout, workDirOf };
+module.exports = { runMain, startTimeout, workDirOf, missingSignals };
 
 if (require.main === module) {
   // Watchdog (design D6): the step never outlives its deadline by more than 5 s.

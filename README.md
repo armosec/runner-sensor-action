@@ -40,7 +40,7 @@ problem outside the action's code cannot fail or hold the job.
 | `check-run-id` | the job's ID | Leave the default |
 | `sensor-package`, `sensor-package-sha256`, `key-in-env` | - | Test only |
 
-Outputs: `status` (`protected`, `not-protected`, `skipped`), `reason`, `unit-id`.
+Outputs: `status` (`protected`, `partially-protected`, `not-protected`, `skipped`), `reason`, `missing-signals`, `unit-id`. `partially-protected` means the sensor runs, but its start-up self-test did not see some signals (exec, open, connect, dns): `reason` is `signals-missing` and `missing-signals` names them, and the job summary and a warning say so.
 
 ## Supported runners
 

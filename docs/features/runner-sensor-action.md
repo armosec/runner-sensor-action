@@ -29,7 +29,7 @@ format of the sensor-backend contract, section 16.
 
 | Step | File | What it does |
 |---|---|---|
-| Main | `src/main.js` (`runMain`) | Checks the inputs (an error names the missing value), the runner and `api-url`. Starts the package download. Sends "start attempted" (`launch`). Prepares the host start in parallel with the download. Starts the agent on the host as the systemd unit `armo-sensor`. Waits until it is ready and alive. One deadline covers all of it (`start-timeout`, default 45 s). Outputs `status` and `reason`, and a summary line |
+| Main | `src/main.js` (`runMain`) | Checks the inputs (an error names the missing value), the runner and `api-url`. Starts the package download. Sends "start attempted" (`launch`). Prepares the host start in parallel with the download. Starts the agent on the host as the systemd unit `armo-sensor`. Waits until it is ready and alive. One deadline covers all of it (`start-timeout`, default 45 s). Outputs `status` (`protected`, `partially-protected`, `not-protected`, `skipped`), `reason` and `missing-signals`, and a summary line |
 | Post | `src/post.js` (`runPost`) | Reads the unit state. Stops the unit: systemd sends the job-end signal (`SIGUSR1`) to the agent and never restarts a stopped unit. Waits up to 5 s for the last flush, then deletes the key folder and any staging folder that a killed start left behind. Sends the "job end report" (`report`), with `sensor.restarts` when the unit restarted. The report reads the sensor state before the job-end stop, so `running` means "ran until the job end"; the log line says it in those words. Warns in the job summary when the sensor did not run for the whole job or restarted |
 
 The post step runs with the default post condition, so it also runs when the job fails. The
@@ -104,7 +104,12 @@ repository's default branch.
 
 The agent's `ready` waits for its detection rules, at most 5 s. When the status file says
 `rulesLoaded: false` (the limit fired), the step warns and the summary notes that detection may
-be incomplete for the first seconds. "Ready" needs the unit active and the agent ready (status file `ready`, or for an agent without
+be incomplete for the first seconds. The agent's `ready` also waits for its signal self-test (at
+most 10 s), and the status file carries the result as `signals` (`ok` or `missing` for exec,
+open, connect and dns). When a signal is `missing`, the step does not say `protected`: `status`
+is `partially-protected`, `reason` is `signals-missing`, `missing-signals` names them, and a
+warning and the summary say which signals do not work. An agent that writes no `signals` gives
+`protected`, as before. "Ready" needs the unit active and the agent ready (status file `ready`, or for an agent without
 runner mode its log line `started open tracing`). The post step reads the unit again: an active
 unit is `running`, a stopped one is `exited` with its exit status. `NRestarts` above 0 gives a
 warning and `sensor.restarts` and `sensor.lastRestartAt` in the report (additive fields), and a

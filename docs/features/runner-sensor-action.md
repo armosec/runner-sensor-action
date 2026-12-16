@@ -45,7 +45,7 @@ binary and its two configuration files, moves the key and the agent's environmen
 | Unit | What |
 |---|---|
 | `armo-sensor` | The agent. `Restart=on-failure`, but not after the job-end signal (`RestartPreventExitStatus=SIGUSR1`). A stop sends `SIGUSR1` to the main process only (`KillMode=mixed`, `KillSignal=SIGUSR1`) and kills what is left after 5 s (`TimeoutStopSec=5`). Its only environment is the env file; its log is root-only |
-| `armo-sensor-mirror` | Copies the unit state (`systemctl show`), the agent's status file and a "log ready" marker into the work folder, so the action reads the same files on both job types. Every 0.1 s during the start (the action polls them every 0.1 s too); twice a second once the status file holds a final state or after 300 rounds |
+| `armo-sensor-mirror` | Copies the unit state (`systemctl show`), the agent's status file and a "log ready" marker into the work folder, so the action reads the same files on both job types. Every 0.1 s during the start (the action polls them every 0.1 s too); every 2 s once the status file holds a final state or after 300 rounds. The unit state file is rewritten only when the reading changes. Each round starts processes that the agent sees as events, so the slow rounds keep the mirror's own share of the agent's work small |
 
 How the start script reaches the host:
 

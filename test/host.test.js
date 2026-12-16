@@ -88,7 +88,7 @@ test('root writes into the work folder go through put (no write through a plante
 
 // Runs the mirror loop with stub systemctl and sleep; the stub sleep logs its
 // argument and stops the loop after `rounds` rounds. Returns the sleeps.
-function mirrorSleeps(statusJson, rounds, prepareWorkDir) {
+function mirrorSleeps(statusJson, rounds, prepareWorkDir, systemctlBody, extraBin) {
   const { execFileSync } = require('node:child_process');
   const d = fs.realpathSync(tmp());
   if (prepareWorkDir) prepareWorkDir(d);
@@ -96,7 +96,7 @@ function mirrorSleeps(statusJson, rounds, prepareWorkDir) {
   const bin = fs.realpathSync(tmp());
   const log = path.join(bin, 'sleeps');
   if (statusJson !== undefined) fs.writeFileSync(path.join(run, 'status.json'), statusJson);
-  fs.writeFileSync(path.join(bin, 'systemctl'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  fs.writeFileSync(path.join(bin, 'systemctl'), systemctlBody || '#!/bin/sh\nexit 1\n', { mode: 0o755 });
   fs.writeFileSync(
     path.join(bin, 'sleep'),
     `#!/bin/sh\necho "$1" >> ${log}\n[ "$(wc -l < ${log})" -ge ${rounds} ] && kill $PPID\nexit 0\n`,
@@ -109,7 +109,7 @@ function mirrorSleeps(statusJson, rounds, prepareWorkDir) {
     // (true when the marker is missing). /bin/sh where dash is not installed.
     const sh = fs.existsSync('/usr/bin/dash') ? '/usr/bin/dash' : '/bin/sh';
     execFileSync(sh, [script, d], {
-      env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+      env: { ...process.env, PATH: `${extraBin ? extraBin + ':' : ''}${bin}:${process.env.PATH}` },
       stdio: 'ignore',
       timeout: 10000,
     });
@@ -117,18 +117,32 @@ function mirrorSleeps(statusJson, rounds, prepareWorkDir) {
     // The stub ends the loop with a signal.
   }
   const copied = fs.existsSync(path.join(d, 'status.json')) ? fs.readFileSync(path.join(d, 'status.json'), 'utf8') : undefined;
-  return { sleeps: fs.readFileSync(log, 'utf8').trim().split('\n'), copied };
+  const unitState = fs.existsSync(path.join(d, 'unit.state')) ? fs.readFileSync(path.join(d, 'unit.state'), 'utf8') : undefined;
+  return { sleeps: fs.readFileSync(log, 'utf8').trim().split('\n'), copied, unitState };
 }
 
-test('mirror: every 0.1 s during the start, every 0.5 s once the state is final', () => {
+test('mirror: every 0.1 s during the start, every 2 s once the state is final', () => {
   assert.deepEqual(mirrorSleeps(undefined, 3).sleeps, ['0.1', '0.1', '0.1']);
   const starting = mirrorSleeps('{"state":"starting"}', 3);
   assert.deepEqual(starting.sleeps, ['0.1', '0.1', '0.1']);
   assert.equal(starting.copied, '{"state":"starting"}');
   const ready = mirrorSleeps('{"state":"ready","readyAt":"x"}', 2);
-  assert.deepEqual(ready.sleeps, ['0.5', '0.5']);
+  assert.deepEqual(ready.sleeps, ['2', '2']);
   assert.equal(ready.copied, '{"state":"ready","readyAt":"x"}');
-  assert.deepEqual(mirrorSleeps('{"state": "error","error":"probes-failed"}', 2).sleeps, ['0.5', '0.5']);
+  assert.deepEqual(mirrorSleeps('{"state": "error","error":"probes-failed"}', 2).sleeps, ['2', '2']);
+});
+
+test('mirror: unit.state is written only when the reading changes', () => {
+  // awk runs only when unit.state is written; the stub logs each call.
+  // The stub systemctl reports a restart from its third call on.
+  const extra = fs.realpathSync(tmp());
+  const sc = `#!/bin/sh\necho x >> ${extra}/calls\nif [ "$(wc -l < ${extra}/calls)" -ge 3 ]; then printf 'ActiveState=active\\nNRestarts=1\\n'; else printf 'ActiveState=active\\nNRestarts=0\\n'; fi\n`;
+  fs.writeFileSync(path.join(extra, 'awk'), `#!/bin/sh\necho x >> ${extra}/writes\necho 1\n`, { mode: 0o755 });
+  const r = mirrorSleeps('{"state":"ready","readyAt":"x"}', 5, undefined, sc, extra);
+  const lines = (f) => fs.readFileSync(path.join(extra, f), 'utf8').trim().split('\n').length;
+  assert.equal(lines('calls'), 5);
+  assert.equal(lines('writes'), 2);
+  assert.match(r.unitState, /NRestarts=1/);
 });
 
 test('mirror: a fast round forks no systemctl; every fifth round is a full round', () => {

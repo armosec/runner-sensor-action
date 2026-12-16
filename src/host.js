@@ -167,6 +167,10 @@ function readStartTimes(dir, fsx) {
 // processes. Every fifth round, and every round after the start (twice a
 // second), is a full round: the unit state and the "log ready" marker too.
 const MIRROR_FAST_ROUNDS = 300;
+// After the start, one round every 2 s. Each round forks processes, and the
+// agent handles every process start and file open as an event, so a 0.5 s
+// loop made about 30 % of the agent's events in a build (2026-12-16 profile).
+const MIRROR_SLOW_SEC = 2;
 function mirrorScript(opts = {}) {
   const runDir = opts.runDir || RUN_DIR;
   const logFile = opts.logFile || LOG_FILE;
@@ -174,14 +178,17 @@ function mirrorScript(opts = {}) {
     'D="$1"',
     PUT,
     'n=0',
+    'last=',
     'while :; do',
     `  if [ "$n" -ge ${MIRROR_FAST_ROUNDS} ] || [ $((n % 5)) -eq 0 ]; then`,
     // ExecMainStartTimestampMonotonic: when the current agent process started
     // (after a restart: the restart time), in microseconds since boot.
     // Only a successful reading replaces unit.state: a failed systemctl call
     // must not look like a stopped unit.
-    `    if s=$(systemctl show ${UNIT} -p ActiveState -p SubState -p NRestarts -p MainPID -p ExecMainStatus -p ExecMainCode -p ExecMainStartTimestampMonotonic 2>/dev/null) && [ -n "$s" ]; then ` +
-      `{ printf '%s\\n' "$s"; echo "UptimeUs=$(awk '{printf "%.0f", $1*1000000}' /proc/uptime)"; echo "NowMs=$(date +%s%3N)"; } | put unit.state; fi`,
+    // Written only when the reading changes: UptimeUs and NowMs are taken
+    // with the reading, so an unchanged file still dates the last restart.
+    `    if s=$(systemctl show ${UNIT} -p ActiveState -p SubState -p NRestarts -p MainPID -p ExecMainStatus -p ExecMainCode -p ExecMainStartTimestampMonotonic 2>/dev/null) && [ -n "$s" ] && [ "$s" != "$last" ]; then ` +
+      `last=$s; { printf '%s\\n' "$s"; echo "UptimeUs=$(awk '{printf "%.0f", $1*1000000}' /proc/uptime)"; echo "NowMs=$(date +%s%3N)"; } | put unit.state; fi`,
     `    if [ ! -e "$D/log-ready" ] && grep -qF ${shq(READY_LINE)} ${shq(logFile)} 2>/dev/null; then : | put log-ready; fi`,
     '  fi',
     // Copy when the source is newer than a root-owned marker under the run
@@ -200,7 +207,7 @@ function mirrorScript(opts = {}) {
     // planted link or FIFO there must not be opened as root.
     `    if [ "$n" -lt ${MIRROR_FAST_ROUNDS} ] && grep -qE '"state": *"(ready|error)"' ${shq(runDir + '/status.json')} 2>/dev/null; then n=${MIRROR_FAST_ROUNDS}; fi`,
     '  fi',
-    `  if [ "$n" -lt ${MIRROR_FAST_ROUNDS} ]; then n=$((n+1)); sleep 0.1; else sleep 0.5; fi`,
+    `  if [ "$n" -lt ${MIRROR_FAST_ROUNDS} ]; then n=$((n+1)); sleep 0.1; else sleep ${MIRROR_SLOW_SEC}; fi`,
     'done',
     '',
   ].join('\n');

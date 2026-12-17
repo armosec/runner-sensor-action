@@ -25,15 +25,15 @@ inputs:
     required: false
     default: ${{ job.check_run_id }}
   sensor-package:
-    description: Test only. Path to a sensor package (.tar.zst or .tar.gz with host-agent, config.json, ig-config.yaml). Used instead of the package that sensor-artifact.json pins.
+    description: Advanced, for ARMO support. Do not set. Path to a sensor package (.tar.zst or .tar.gz with host-agent, config.json, ig-config.yaml). Used instead of the package that sensor-artifact.json pins.
     required: false
     default: ''
   sensor-package-sha256:
-    description: Test only. The sha256 of sensor-package.
+    description: Advanced, for ARMO support. Do not set. The sha256 of sensor-package.
     required: false
     default: ''
   key-in-env:
-    description: Test only. Also pass the key in the agent environment, for agent test builds without runner mode. Never with a production key.
+    description: Advanced, for ARMO support. Do not set. Also pass the key in the agent environment, for agent builds without runner mode.
     required: false
     default: 'false'
 outputs:

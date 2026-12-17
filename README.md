@@ -1,7 +1,7 @@
 # armo-protection
 
-ARMO runtime protection for GitHub-hosted Linux runners. It starts the ARMO sensor on the runner. ARMO then monitors the job and
-raises incidents that name the job. The step never fails the job.
+ARMO runtime protection for GitHub-hosted Linux runners. It starts the ARMO sensor on the
+runner. ARMO then monitors the job and raises incidents that name the job. The step never fails the job.
 
 ## Use
 
@@ -26,7 +26,8 @@ jobs:
       # your steps
 ```
 
-Store the agent access key as the repository or organization secret `ARMO_ACCESS_KEY`. If your
+Store your ARMO agent access key (the install guide shows where to find it) as the repository or
+organization secret `ARMO_ACCESS_KEY`. If your
 account is in a region other than the default, the guide adds `api-url`.
 
 Pin the action by commit SHA, as the guide does. `continue-on-error` and `timeout-minutes` make
@@ -42,7 +43,7 @@ sure that even a problem outside the action's code cannot fail or hold the job.
 | `enabled` | `true` | `false` turns the sensor off and still reports that the step ran |
 | `start-timeout` | `45` | Seconds for the whole step, including the wait until the sensor is ready |
 | `check-run-id` | the job's ID | Leave the default |
-| `sensor-package`, `sensor-package-sha256`, `key-in-env` | - | For ARMO's own tests. Do not set |
+| `sensor-package`, `sensor-package-sha256`, `key-in-env` | - | Advanced, for ARMO support. Do not set |
 
 Outputs: `status` (`protected`, `partially-protected`, `not-protected`, `skipped`), `reason`, `missing-signals`, `unit-id`. `partially-protected` means the sensor runs, but its start-up self-test did not see some signals (exec, open, connect, dns): `reason` is `signals-missing` and `missing-signals` names them, and the job summary and a warning say so.
 
@@ -50,7 +51,8 @@ Outputs: `status` (`protected`, `partially-protected`, `not-protected`, `skipped
 
 GitHub-hosted Linux runners, x64 and arm64. Plain jobs need `sudo` (standard on hosted
 runners). `container:` jobs need the Docker socket (GitHub mounts it); the job image can be any
-image. The action skips Windows, macOS, self-hosted runners and `ubuntu-slim`, with a notice.
+image. The action skips Windows, macOS, self-hosted runners and `ubuntu-slim` (the
+single-CPU container runner), with a notice.
 When the action cannot start the sensor, the job shows "not monitored" with the reason.
 
 GitHub runs no JavaScript action in two kinds of `container:` jobs, so this step cannot run there:

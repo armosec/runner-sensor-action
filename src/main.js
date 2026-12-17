@@ -276,8 +276,8 @@ async function runMain(deps) {
     QUEUE_DIR: '/var/lib/host-agent',
   };
   if (keyInEnv) {
-    // Test builds of the agent without runner mode read the key only from
-    // the environment. Never use it with a real key outside tests.
+    // Agent builds without runner mode read the key only from the
+    // environment.
     agentEnv.X_API_KEY = accessKey;
   }
   host.writeWorkFiles(workDir, { env: agentEnv, accessKey });

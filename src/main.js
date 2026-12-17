@@ -1,7 +1,7 @@
 'use strict';
 // armo-protection, main step: check the inputs and the runner, send "start
 // attempted" (launch), start the sensor binary on the host as a systemd unit,
-// wait until it is ready and alive. One delivery way (plan 23.14): plain job
+// wait until it is ready and alive. Plain job
 // with sudo, `container:` job with the Docker socket launcher. Fail open: one
 // deadline for the step, a watchdog, exit code 0 on every path.
 
@@ -43,7 +43,7 @@ function inContainer() {
   return fs.existsSync('/.dockerenv') || fs.existsSync('/run/.containerenv');
 }
 
-// 5 to 300 seconds for the whole main step (design D6, default 45).
+// 5 to 300 seconds for the whole main step (default 45).
 function startTimeout(value) {
   const n = Number(value);
   if (value === '' || !Number.isFinite(n)) return 45;
@@ -112,7 +112,7 @@ async function runMain(deps) {
   gh.saveState('work-dir', workDir, env);
   gh.setOutput('unit-id', unitId, env);
 
-  // 1. Inputs first, with a message that names the missing value (plan 23.13).
+  // 1. Inputs first, with a message that names the missing value.
   const missing = [];
   if (!customerGuid) missing.push('account-id');
   if (!accessKey) missing.push('access-key');
@@ -135,7 +135,7 @@ async function runMain(deps) {
     return { launch: 'api-url-not-allowed' };
   }
 
-  // 2. The runner: start, or skip with a reason (design section 4).
+  // 2. The runner: start, or skip with a reason.
   let skip; // { reason, detail }
   const socket = d.dockerSocket();
   const jobInContainer = d.inContainer();
@@ -153,7 +153,7 @@ async function runMain(deps) {
     }
   }
 
-  // 3. The package: start the download now, in parallel with the rest (plan 23.13).
+  // 3. The package: start the download now, in parallel with the rest.
   const arch = identity.normaliseArch(env.RUNNER_ARCH, process.arch);
   const versions = d.versions || pkgmod.readVersions(VERSIONS_FILE);
   const pkg = skip ? undefined : pkgmod.packageFor(arch, versions, gh.getInput('sensor-package', env), gh.getInput('sensor-package-sha256', env));
@@ -255,7 +255,7 @@ async function runMain(deps) {
   if (runner.prepare) runner.prepare(path.join(workDir, 'start.sh'), left());
   mark('host-access');
 
-  // 6. The agent's whole environment (design D8 and section 6), as a
+  // 6. The agent's whole environment, as a
   // root-only file. Nothing is inherited from the job.
   const agentEnv = {
     ARMO_RUNNER_MODE: 'github-hosted',
@@ -365,7 +365,7 @@ async function runMain(deps) {
 module.exports = { runMain, startTimeout, workDirOf, missingSignals };
 
 if (require.main === module) {
-  // Watchdog (design D6): the step never outlives its deadline by more than 5 s.
+  // Watchdog: the step never outlives its deadline by more than 5 s.
   const sec = startTimeout(gh.getInput('start-timeout'));
   setTimeout(() => {
     process.stdout.write('::warning title=ARMO protection::The ARMO protection step reached its time limit. The job continues.\n');

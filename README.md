@@ -3,42 +3,46 @@
 ARMO runtime protection for GitHub-hosted Linux runners. It starts the ARMO sensor on the runner. ARMO then monitors the job and
 raises incidents that name the job. The step never fails the job.
 
-Status: early test build. It runs against the ARMO dev environment only.
-
 ## Use
 
-Add the step as the **first step** of the job. Steps that run before the sensor is ready are
-not monitored.
+In the ARMO platform, open the install guide of a GitHub-hosted runner and copy the
+step from it. The guide fills in your account ID and the current release of this
+action. Add the step as the **first step** of each job that you want to protect. Steps that run
+before the sensor is ready are not monitored.
 
 ```yaml
 jobs:
   build:
     runs-on: ubuntu-24.04
     steps:
-      - uses: armosec/runner-sensor-action@<commit SHA>
+      # ARMO runtime protection. Keep this as the first step of the job.
+      - uses: armosec/runner-sensor-action@<commit SHA> # <release>
         continue-on-error: true
         timeout-minutes: 2
         with:
-          account-id: ${{ secrets.ARMO_ACCOUNT_ID }}
+          account-id: <your ARMO account ID>
           access-key: ${{ secrets.ARMO_ACCESS_KEY }}
       - uses: actions/checkout@v4
       # your steps
 ```
 
-Pin the action by commit SHA. `continue-on-error` and `timeout-minutes` make sure that even a
-problem outside the action's code cannot fail or hold the job.
+Store the agent access key as the repository or organization secret `ARMO_ACCESS_KEY`. If your
+account is in a region other than the default, the guide adds `api-url`.
+
+Pin the action by commit SHA, as the guide does. `continue-on-error` and `timeout-minutes` make
+sure that even a problem outside the action's code cannot fail or hold the job.
 
 ## Inputs
 
 | Input | Default | Meaning |
 |---|---|---|
 | `access-key` | - | ARMO agent access key. Store it as a secret |
-| `account-id` | - | ARMO account ID. Store it as a secret |
+| `account-id` | - | ARMO account ID |
 | `api-url` | `api.armosec.io` | ARMO API host of your region. Only ARMO API hosts are allowed |
 | `enabled` | `true` | `false` turns the sensor off and still reports that the step ran |
 | `start-timeout` | `45` | Seconds for the whole step, including the wait until the sensor is ready |
 | `check-run-id` | the job's ID | Leave the default |
-| `sensor-package`, `sensor-package-sha256`, `key-in-env` | - | Test only |
+| `sensor-package`, `sensor-package-sha256`, `key-in-env` | - | For ARMO's own tests. Do not set |
 
 Outputs: `status` (`protected`, `partially-protected`, `not-protected`, `skipped`), `reason`, `missing-signals`, `unit-id`. `partially-protected` means the sensor runs, but its start-up self-test did not see some signals (exec, open, connect, dns): `reason` is `signals-missing` and `missing-signals` names them, and the job summary and a warning say so.
 
@@ -74,3 +78,12 @@ request. The pin never moves by itself.
 The current pin is runner package v0.0.664.
 
 Details: [docs/features/runner-sensor-action.md](docs/features/runner-sensor-action.md).
+
+## Security
+
+Report a security problem privately, as [SECURITY.md](SECURITY.md) says. Do not open a public
+issue.
+
+## License
+
+[Apache License 2.0](LICENSE).

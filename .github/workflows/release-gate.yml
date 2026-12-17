@@ -1,23 +1,23 @@
-# Release gate (SUB-10408). A gate on the pull request that changes the pinned sensor: it starts the
-# coverage gate of armosec/github-hosted-runners-test with the new public runner package and fails
-# when any of the five runner labels is not "protected".
+# Release gate. A check on the pull request that changes the pinned sensor: it starts ARMO's
+# coverage gate (a workflow in a separate test repository, TEST_REPO below) with the new public
+# runner package and fails when any of the five runner labels is not "protected".
 #
 # Start: update-sensor-pin.yml opens the pin pull request with github.token, which starts no
 # pull_request workflow, so it starts this workflow on the pin branch with workflow_dispatch. A run
 # started on the branch is a check on the branch head commit, so the check "release-gate" shows on
 # the pull request. The gate reads the tag from sensor-artifact.json on the branch and fails when the
-# input tag is a different one, so a dispatch with another tag cannot pass for this pin. A new push to the pin branch after the dispatch leaves the check missing on the new
-# head commit: dispatch it again.
+# input tag is a different one, so a dispatch with another tag cannot pass for this pin. A new push
+# to the pin branch after the dispatch leaves the check missing on the new head commit: dispatch it
+# again.
 #
 # Every other pull request: the same job also runs on pull_request, so the required check reports
 # on every pull request. It passes at once when sensor-artifact.json is the same as on the base
 # branch, and runs the gate when the pull request changes it. A pull_request run uses the workflow
-# file of the pull request, so the check trusts authors with write access (forks get no secret,
-# and a fork that changes the pin fails at the missing GATE_TOKEN).
+# file of the pull request, so the check trusts authors with write access. A fork gets no secret,
+# so a fork pull request that changes the pin fails.
 #
-# Needs (admin): the secret GATE_TOKEN, a fine-grained token (or GitHub App token) for the repository
-# armosec/github-hosted-runners-test only, with Actions: read and write; and the check "release-gate"
-# (the job name) as a required check on main. Works only after the coverage gate is on the test repo's default branch.
+# Maintainers: the secret GATE_TOKEN gives Actions read and write on TEST_REPO only, and
+# "release-gate" (the job name) is a required check on main.
 name: release-gate
 on:
   pull_request:

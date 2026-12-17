@@ -6,7 +6,7 @@ inputs:
     description: ARMO agent access key. Store it as a secret. Use the limited agent key.
     required: false
   account-id:
-    description: ARMO account ID. Store it as a secret.
+    description: ARMO account ID.
     required: false
   api-url:
     description: ARMO API host of your region. Only ARMO API hosts are allowed.

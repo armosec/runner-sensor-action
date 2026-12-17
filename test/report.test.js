@@ -92,7 +92,7 @@ test('send respects the time limit', async () => {
   assert.ok(Date.now() - t0 < 1500);
 });
 
-test('launch and report entries match the contract shape', () => {
+test('launch and report entries match the message shape', () => {
   const ci = { provider: 'github', github: { runId: 1 } };
   const launch = report.launchEntry({ reason: 'starting', unitId: 'u', launchedAt: 't', action: { version: 'v0.1.0' }, ci });
   assert.deepEqual(launch, {

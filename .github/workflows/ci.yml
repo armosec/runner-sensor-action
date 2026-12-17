@@ -19,8 +19,8 @@ jobs:
           node-version: '24'
       - run: node --test 'test/**/*.test.js'
   # The action with no credential must pass the job and start nothing
-  # (fail open, fork pull request case). Real sensor runs live in the
-  # private test repo, which holds the test builds of the agent.
+  # (fail open, fork pull request case). Real sensor runs are tested
+  # outside this repository.
   no-credential:
     runs-on: ubuntu-24.04
     timeout-minutes: 5

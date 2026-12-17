@@ -1,5 +1,5 @@
 'use strict';
-// armo-protection, post step (action design, section 1, steps 6 to 9): read
+// armo-protection, post step: read
 // the sensor's state from the mirror, send the job-end signal and wait for the
 // last flush, delete the key, send the job end report, warn in the job
 // summary. Fail open, 20 s at most.
@@ -25,11 +25,11 @@ const docker = require('./docker');
 const host = require('./host');
 const ctx = require('./context');
 
-const FLUSH_WAIT_SEC = 5; // design D7: wait up to 5 s for the last flush
-const POST_LIMIT_MS = 20000; // design D6: stop 5 s, send 10 s, margin 5 s
+const FLUSH_WAIT_SEC = 5; // wait up to 5 s for the last flush
+const POST_LIMIT_MS = 20000; // stop 5 s, send 10 s, margin 5 s
 const POST_DEADLINE_MS = 16000; // the step's own work; the watchdog is the backstop
 
-// From what the post step finds to the report's sensor block (design section 7).
+// From what the post step finds to the report's sensor block.
 // found: { unit, status, wasReady }
 function sensorState(launch, savedReason, found) {
   if (launch !== 'starting') return { state: 'not-launched' };

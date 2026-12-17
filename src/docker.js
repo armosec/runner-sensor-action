@@ -1,6 +1,6 @@
 'use strict';
 // A small Docker Engine API client over the unix socket. No docker CLI: most
-// job container images have none (action design, section 3). Every request
+// job container images have none. Every request
 // has a hard time limit.
 
 const fs = require('node:fs');

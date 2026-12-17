@@ -3,7 +3,6 @@ type: reality
 status: active
 owner: armosec
 scope: repo
-origin_project: shared-designs-and-docs/projects/epics/github-runners-protection/action-design.md
 related_code:
   - action.yml
   - src/main.js
@@ -21,16 +20,14 @@ related_code:
 
 A user adds this action as the first step of a job on a GitHub-hosted Linux runner. It starts
 the ARMO host agent on the runner VM and tells ARMO that the step ran. It never fails the job.
-It follows the action design (`action-design.md` in the epic folder of the docs hub), the
-delivery decision of plan section 23.14 (one way: the binary, no sensor image), and the wire
-format of the sensor-backend contract, section 16.
+The sensor runs as a binary on the host in both job types; there is no sensor image.
 
 ## What each step does
 
 | Step | File | What it does |
 |---|---|---|
 | Main | `src/main.js` (`runMain`) | Checks the inputs (an error names the missing value), the runner and `api-url`. Starts the package download. Sends "start attempted" (`launch`). Prepares the host start in parallel with the download. Starts the agent on the host as the systemd unit `armo-sensor`. Waits until it is ready and alive. One deadline covers all of it (`start-timeout`, default 45 s). Outputs `status` (`protected`, `partially-protected`, `not-protected`, `skipped`), `reason` and `missing-signals`, and a summary line |
-| Post | `src/post.js` (`runPost`) | Reads the unit state. Stops the unit: systemd sends the job-end signal (`SIGUSR1`) to the agent and never restarts a stopped unit. Waits up to 5 s for the last flush, then deletes the key folder and any staging folder that a killed start left behind. Sends the "job end report" (`report`), with `sensor.restarts` when the unit restarted. The report takes the sensor state from one fresh `systemctl show` reading that the end script makes right before the stop request (`unit.final`), not only from the mirror's copy, which can be up to 2 s old. So a crash in the last seconds of the job is reported as `exited`, and `running` means "ran until the job end"; the log line says it in those words. When the end script cannot run, the mirror's copy is used Warns in the job summary when the sensor did not run for the whole job or restarted |
+| Post | `src/post.js` (`runPost`) | Reads the unit state. Stops the unit: systemd sends the job-end signal (`SIGUSR1`) to the agent and never restarts a stopped unit. Waits up to 5 s for the last flush, then deletes the key folder and any staging folder that a killed start left behind. Sends the "job end report" (`report`), with `sensor.restarts` when the unit restarted. The report takes the sensor state from one fresh `systemctl show` reading that the end script makes right before the stop request (`unit.final`), not only from the mirror's copy, which can be up to 2 s old. So a crash in the last seconds of the job is reported as `exited`, and `running` means "ran until the job end"; the log line says it in those words. When the end script cannot run, the mirror's copy is used. Warns in the job summary when the sensor did not run for the whole job or restarted |
 
 The post step runs with the default post condition, so it also runs when the job fails. The
 action is the first step, so its post step runs last. A watchdog ends the main step at its
@@ -93,15 +90,14 @@ download it. The test-only input `sensor-package` still lets a test pass another
 manual workflow `update-sensor-pin` moves the pin to a
 public runner package release; it runs the unit tests and starts `ci.yml` and `release-gate.yml`
 on its pull request branch, because a pull request opened with `github.token` starts no
-`pull_request` workflow. The release gate starts the coverage gate of
-`armosec/github-hosted-runners-test` with the new package and fails when any of the five runner
-labels is not protected. It fails too when its tag is not the tag that `sensor-artifact.json`
+`pull_request` workflow. The release gate starts ARMO's coverage gate (a workflow in a
+separate test repository) with the new package and fails when any of the five runner labels is
+not protected. It fails too when its tag is not the tag that `sensor-artifact.json`
 pins on that commit. The same job (`release-gate`) also runs on every pull request to main, so the
 required check never waits on a pull request that the pin workflow did not open: it passes at once
 when `sensor-artifact.json` is the same as on the base branch, and runs the gate when the pull
-request changes it. It needs the secret `GATE_TOKEN` (Actions read and write on the test
-repository only), the required check `release-gate` on main, and the coverage gate on the test
-repository's default branch.
+request changes it. It needs a repository secret with access to the test repository
+and the required check `release-gate` on main.
 
 ## Liveness
 
@@ -148,7 +144,7 @@ an ARMO host, both over https, with no redirect. One try and one retry inside 10
 | In a container without the Docker socket (the `ubuntu-slim` shape) | `skipped-unsupported`, a notice that says to move the job |
 | `enabled: false` | `skipped-disabled` |
 | No package pinned, a bad checksum, a broken package | `never-started`, `binary-download-failed` |
-| Plain job without `sudo -n` | `never-started`, `unknown` (the contract has no code for it; the warning says that passwordless sudo is missing) |
+| Plain job without `sudo -n` | `never-started`, `unknown` (the message format has no code for it; the warning says that passwordless sudo is missing) |
 | `container:` job: the Docker socket does not answer, or the launcher fails | `never-started`, `docker-missing`, with the launcher error |
 
 ## Known limits

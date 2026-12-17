@@ -36,7 +36,7 @@ test('keyOnly keeps only the join key', () => {
   assert.deepEqual(Object.keys(ci.github), ['repositoryId', 'runId', 'attempt', 'runnerName', 'checkRunId']);
 });
 
-test('makeUnitId follows contract section 16.2', () => {
+test('makeUnitId: job key and a random part', () => {
   const ci = identity.readCiIdentity(jobEnv());
   assert.equal(
     identity.makeUnitId(ci, '3f9a0c1d2b4e5f60'),

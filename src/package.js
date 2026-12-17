@@ -1,5 +1,5 @@
 'use strict';
-// The sensor package (plan 23.14): download, checksum and unpack in one
+// The sensor package: download, checksum and unpack in one
 // stream, in Node, so the job image needs no zstd or tar. The package is a
 // tar, compressed with zstd (.tar.zst) or gzip (.tar.gz), with host-agent,
 // config.json and ig-config.yaml.

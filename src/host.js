@@ -1,5 +1,5 @@
 'use strict';
-// Runs the sensor on the host as the systemd unit `armo-sensor` (plan 23.14).
+// Runs the sensor on the host as the systemd unit `armo-sensor`.
 // One host script for both job types:
 //   - plain job: the script runs with `sudo -n`;
 //   - `container:` job: a launcher container from the job's own image,

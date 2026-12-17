@@ -1,6 +1,6 @@
 'use strict';
 // Points sensor-artifact.json at one public release of the runner package
-// (SUB-10388). Usage: node scripts/update-sensor-pin.js v0.0.N
+// Usage: node scripts/update-sensor-pin.js v0.0.N
 //
 // It reads SHA256SUMS from the public package host, then downloads and unpacks
 // each package with the action's own code (fetchAndUnpack): the same checksum
@@ -53,7 +53,7 @@ async function buildPin(tag, fetchImpl = fetch, tmpRoot = os.tmpdir()) {
     binary[arch] = { url, sha256, format: 'gz' };
   }
   return {
-    comment: `The sensor package that this action release runs (design D10): runner package ${tag} from the public package host. Set by scripts/update-sensor-pin.js, which checked both packages.`,
+    comment: `The sensor package that this action release runs: runner package ${tag} from the public package host. Set by scripts/update-sensor-pin.js, which checked both packages.`,
     binary,
   };
 }

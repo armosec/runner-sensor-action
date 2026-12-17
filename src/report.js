@@ -1,11 +1,10 @@
 'use strict';
 // The action's two monitored units messages ("launch" and "report") and their
-// delivery to careportsreceiver (sensor-backend-contract.md, sections 4.2,
-// 16.4 to 16.9).
+// delivery to the ARMO API.
 
 const ENDPOINT = '/cloud/v1/monitoredUnits';
-const TOTAL_TIME_LIMIT_MS = 10000; // contract 16.4: one retry, inside 10 seconds
-const STOP_STATUSES = new Set([401, 402, 403]); // contract 16.9: stop at once
+const TOTAL_TIME_LIMIT_MS = 10000; // one retry, inside 10 seconds
+const STOP_STATUSES = new Set([401, 402, 403]); // stop at once
 
 function envelope({ actionVersion, stepStartedAt, node, now, entry }) {
   return {
@@ -44,7 +43,7 @@ function reportEntry({ unitId, reportedAt, action, sensor, ci }) {
   if (sensor.exitCode !== undefined) s.exitCode = sensor.exitCode;
   if (sensor.reason) s.reason = sensor.reason;
   if (sensor.lastStatusAt) s.lastStatusAt = sensor.lastStatusAt;
-  // Additive (plan 23.14, proposal 3): the unit restarted during the job.
+  // Optional: the unit restarted during the job.
   if (sensor.restarts > 0) s.restarts = sensor.restarts;
   if (sensor.lastRestartAt) s.lastRestartAt = sensor.lastRestartAt;
   return {
@@ -60,7 +59,7 @@ function reportEntry({ unitId, reportedAt, action, sensor, ci }) {
 
 class ReportError extends Error {}
 
-// Design D9: the key goes only to an ARMO host over https. API hosts are
+// The key goes only to an ARMO host over https. API hosts are
 // api.armosec.io and its regional or environment variants (api-us, api-dev, ...).
 const API_HOST = /^api(-[a-z0-9]+)*\.armosec\.io$/;
 const ARMO_DOMAIN = /(^|\.)armosec\.io$/;

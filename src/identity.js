@@ -14,7 +14,7 @@ function nonEmpty(value) {
   return value === undefined || value === null || value === '' ? undefined : String(value);
 }
 
-// The `ci` block of the contract (sensor-backend-contract.md, section 16.6).
+// The `ci` block of the messages to the ARMO API.
 // Absent values are left out, so the JSON carries only what the runner knows.
 function readCiIdentity(env, checkRunId) {
   const github = {
@@ -38,7 +38,7 @@ function readCiIdentity(env, checkRunId) {
   return { provider: 'github', github };
 }
 
-// The key fields only, for the report entry (contract section 16.4 example).
+// The key fields only, for the report entry.
 function keyOnly(ci) {
   const github = {};
   for (const key of ['repositoryId', 'runId', 'attempt', 'runnerName', 'checkRunId']) {
@@ -47,7 +47,7 @@ function keyOnly(ci) {
   return { provider: 'github', github };
 }
 
-// unit.id of a host-job unit (contract section 16.2): the job key and a random
+// unit.id of a host-job unit: the job key and a random
 // part, so code outside this job cannot guess the ID.
 function makeUnitId(ci, randomHex) {
   const g = ci.github;
@@ -74,7 +74,7 @@ function detectRunner(env, facts) {
   return { supported: true };
 }
 
-// Normalised CPU type (contract section 16.3).
+// Normalised CPU type.
 function normaliseArch(runnerArch, machine) {
   const a = String(runnerArch || machine || '').toLowerCase();
   if (a === 'x64' || a === 'x86_64' || a === 'amd64') return 'x64';

@@ -1,0 +1,94 @@
+# Release gate (SUB-10408). A gate on the pull request that changes the pinned sensor: it starts the
+# coverage gate of armosec/github-hosted-runners-test with the new public runner package and fails
+# when any of the five runner labels is not "protected".
+#
+# Start: update-sensor-pin.yml opens the pin pull request with github.token, which starts no
+# pull_request workflow, so it starts this workflow on the pin branch with workflow_dispatch. A run
+# started on the branch is a check on the branch head commit, so the check "release-gate" shows on
+# the pull request. The gate reads the tag from sensor-artifact.json on the branch and fails when the
+# input tag is a different one, so a dispatch with another tag cannot pass for this pin. A new push to the pin branch after the dispatch leaves the check missing on the new
+# head commit: dispatch it again.
+#
+# Every other pull request: the same job also runs on pull_request, so the required check reports
+# on every pull request. It passes at once when sensor-artifact.json is the same as on the base
+# branch, and runs the gate when the pull request changes it. A pull_request run uses the workflow
+# file of the pull request, so the check trusts authors with write access (forks get no secret,
+# and a fork that changes the pin fails at the missing GATE_TOKEN).
+#
+# Needs (admin): the secret GATE_TOKEN, a fine-grained token (or GitHub App token) for the repository
+# armosec/github-hosted-runners-test only, with Actions: read and write; and the check "release-gate"
+# (the job name) as a required check on main. Works only after the coverage gate is on the test repo's default branch.
+name: release-gate
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Runner package release of the pin, for example v0.0.620
+        required: true
+permissions:
+  contents: read
+# A new push replaces the gate run of the old head.
+concurrency:
+  group: release-gate-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  gate:
+    name: release-gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Is the sensor pin changed?
+        id: pin
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ "$EVENT" = workflow_dispatch ]; then
+            [[ "$INPUT_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "bad tag $INPUT_TAG" >&2; exit 1; }
+            echo "tag=$INPUT_TAG" >> "$GITHUB_OUTPUT"
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          elif git diff --quiet "$BASE_SHA" HEAD -- sensor-artifact.json; then
+            echo "sensor-artifact.json is not changed: no gate needed." | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            tag=$(jq -r '.binary.x64.url' sensor-artifact.json | sed -n 's#.*/runner/\(v[0-9.]*\)/.*#\1#p')
+            echo "sensor-artifact.json is changed: gate for $tag." | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "tag=$tag" >> "$GITHUB_OUTPUT"
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Start the coverage gate with the new sensor
+        if: steps.pin.outputs.run == 'true'
+        # The token is visible to this step only, not to the checkout step.
+        env:
+          GH_TOKEN: ${{ secrets.GATE_TOKEN }}
+          TEST_REPO: armosec/github-hosted-runners-test
+          TAG: ${{ steps.pin.outputs.tag }}
+        run: |
+          [ -n "$GH_TOKEN" ] || { echo "the secret GATE_TOKEN is not set" >&2; exit 1; }
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "bad tag $TAG" >&2; exit 1; }
+          # The gate must test the package that this commit pins, on both CPU types.
+          for arch in x64 arm64; do
+            pinned=$(jq -r ".binary.$arch.url" sensor-artifact.json | sed -n 's#.*/runner/\(v[0-9.]*\)/.*#\1#p')
+            [ "$pinned" = "$TAG" ] || { echo "sensor-artifact.json pins '$pinned' for $arch, not $TAG" >&2; exit 1; }
+          done
+          # The run name carries a token that is unique to this run, so the right run is found.
+          token="pin-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          gh workflow run coverage-gate.yml --repo "$TEST_REPO" --ref main -f agent_tag="$TAG" -f reason="$token"
+          id=""
+          for _ in $(seq 1 30); do
+            id=$(gh run list --repo "$TEST_REPO" --workflow coverage-gate.yml --event workflow_dispatch --limit 20 \
+                   --json databaseId,displayTitle --jq ".[] | select(.displayTitle | contains(\"$token\")) | .databaseId" | head -1)
+            [ -n "$id" ] && break
+            sleep 5
+          done
+          [ -n "$id" ] || { echo "the gate run did not start" >&2; exit 1; }
+          echo "Coverage gate run: https://github.com/$TEST_REPO/actions/runs/$id" | tee -a "$GITHUB_STEP_SUMMARY"
+          # --exit-status: the run fails when any label is not protected.
+          gh run watch "$id" --repo "$TEST_REPO" --exit-status --interval 30

@@ -19,7 +19,10 @@ function plainHost(env, host) {
         if (host && host.start === false) return false;
         hostWrites(workDir(env), host);
       }
-      if (p.endsWith('end.sh')) fs.writeFileSync(path.join(workDir(env), 'end.result'), host && host.endTimeout ? 'timeout\n' : 'exited 7\n');
+      if (p.endsWith('end.sh')) {
+        if (host && host.final) fs.writeFileSync(path.join(workDir(env), 'unit.final'), host.final);
+        fs.writeFileSync(path.join(workDir(env), 'end.result'), host && host.endTimeout ? 'timeout\n' : 'exited 7\n');
+      }
       return true;
     },
   });
@@ -52,8 +55,22 @@ test('plain job: launch, package, sudo start, ready; post: job end, report runni
   assert.equal(readKv(env.GITHUB_OUTPUT).status, 'protected');
   assert.match(fs.readFileSync(env.GITHUB_STEP_SUMMARY, 'utf8'), /Monitored from /);
 
-  const p = await runPost({ env: postEnv(env), fetchImpl: f, exec });
+  const out = [];
+  const write = process.stdout.write;
+  process.stdout.write = (chunk) => { out.push(String(chunk)); return true; };
+  let p;
+  try {
+    p = await runPost({ env: postEnv(env), fetchImpl: f, exec });
+  } finally {
+    process.stdout.write = write;
+  }
   assert.equal(p.sent, true);
+  // The two post-step lines agree: the sensor exited at the job end, and the
+  // report line does not call it "running".
+  const log = out.join('');
+  assert.match(log, /sensor sent its last events and exited/);
+  assert.match(log, /job end report sent \(the sensor ran until the job end\)/);
+  assert.ok(!log.includes('sensor running'));
   assert.ok(exec.calls.some((c) => String(c.args[2]).endsWith('end.sh')));
   const end = fs.readFileSync(path.join(workDir(env), 'end.sh'), 'utf8');
   // The job end is a stop request; the unit turns it into SIGUSR1 (KillSignal).
@@ -90,6 +107,49 @@ test('rules not loaded at ready (rulesLoaded false): warning and a summary note'
   const exec2 = fakeExec({ onScript: (p) => { if (p.endsWith('start.sh')) hostWrites(workDir(env2), { ready: 'none', status: { state: 'ready', rulesLoaded: true } }); } });
   await runMain(deps(env2, fakeFetch([200]), { exec: exec2 }));
   assert.ok(!fs.readFileSync(env2.GITHUB_STEP_SUMMARY, 'utf8').includes('late'));
+});
+
+test('a missing signal gives partially-protected, never protected', async () => {
+  const env = pkgEnv();
+  const signals = { exec: 'ok', open: 'missing', connect: 'ok', dns: 'missing' };
+  const exec = fakeExec({ onScript: (p) => { if (p.endsWith('start.sh')) hostWrites(workDir(env), { ready: 'none', status: { state: 'ready', signals } }); } });
+  const written = [];
+  const orig = process.stdout.write;
+  process.stdout.write = (c) => { written.push(String(c)); return true; };
+  let r;
+  try {
+    r = await runMain(deps(env, fakeFetch([200]), { exec }));
+  } finally {
+    process.stdout.write = orig;
+  }
+  const out = { text: () => written.join('') };
+  assert.equal(r.ready, true);
+  const o = readKv(env.GITHUB_OUTPUT);
+  assert.equal(o.status, 'partially-protected');
+  assert.equal(o.reason, 'signals-missing');
+  assert.equal(o['missing-signals'], 'open, dns');
+  assert.match(fs.readFileSync(env.GITHUB_STEP_SUMMARY, 'utf8'), /Partially monitored .*open, dns signals do not work/);
+  assert.match(out.text(), /::warning title=ARMO sensor::ARMO: the sensor runs, but these signals do not work: open, dns\./);
+});
+
+test('all signals ok, or an agent without signals: protected', async () => {
+  for (const status of [{ state: 'ready', signals: { exec: 'ok', open: 'ok', connect: 'ok', dns: 'ok' } }, { state: 'ready' }]) {
+    const env = pkgEnv();
+    const exec = fakeExec({ onScript: (p) => { if (p.endsWith('start.sh')) hostWrites(workDir(env), { ready: 'none', status }); } });
+    await runMain(deps(env, fakeFetch([200]), { exec }));
+    const o = readKv(env.GITHUB_OUTPUT);
+    assert.equal(o.status, 'protected');
+    assert.equal(o['missing-signals'], undefined);
+  }
+});
+
+test('missingSignals: report order, unknown signals last, non-ok counts as missing', () => {
+  const { missingSignals } = require('../src/main');
+  assert.deepEqual(missingSignals(undefined), []);
+  assert.deepEqual(missingSignals({ state: 'ready' }), []);
+  assert.deepEqual(missingSignals({ signals: ['dns'] }), []);
+  assert.deepEqual(missingSignals({ signals: { dns: 'missing', exec: 'missing', open: 'ok' } }), ['exec', 'dns']);
+  assert.deepEqual(missingSignals({ signals: { zeta: 'degraded', exec: 'ok' } }), ['zeta']);
 });
 
 test('a restart is reported: warning in main, restarts in the report and the summary', async () => {
@@ -301,6 +361,36 @@ test('start-up deadline: start-timeout; post reports never-started', async () =>
   assert.equal(readKv(env.GITHUB_OUTPUT).reason, 'start-timeout');
   await runPost({ env: postEnv(env), fetchImpl: f, exec });
   assert.deepEqual(f.posts()[1].body.entries[0].sensor, { state: 'never-started', reason: 'start-timeout' });
+});
+
+test('post: a crash after the last mirror round shows in the fresh reading of the end script', async () => {
+  const env = pkgEnv();
+  const f = fakeFetch([200]);
+  // The mirror's unit.state still says active; the end script reads failed.
+  const exec = plainHost(env, { final: 'ActiveState=failed\nSubState=failed\nNRestarts=0\nExecMainStatus=139\n' });
+  await runMain(deps(env, f, { exec }));
+  await runPost({ env: postEnv(env), fetchImpl: f, exec });
+  assert.deepEqual(f.posts()[1].body.entries[0].sensor, { state: 'exited', exitCode: 139, reason: 'sensor-exited' });
+});
+
+test('post: a sensor inside an automatic restart at the job end is running with its restart', async () => {
+  const env = pkgEnv();
+  const f = fakeFetch([200]);
+  const exec = plainHost(env, { final: 'ActiveState=activating\nSubState=auto-restart\nNRestarts=1\nExecMainStatus=139\n' });
+  await runMain(deps(env, f, { exec }));
+  await runPost({ env: postEnv(env), fetchImpl: f, exec });
+  const sensor = f.posts()[1].body.entries[0].sensor;
+  assert.equal(sensor.state, 'running');
+  assert.equal(sensor.restarts, 1);
+});
+
+test('post: a fresh reading that still says active keeps running', async () => {
+  const env = pkgEnv();
+  const f = fakeFetch([200]);
+  const exec = plainHost(env, { final: 'ActiveState=active\nSubState=running\nNRestarts=0\nExecMainStatus=0\n' });
+  await runMain(deps(env, f, { exec }));
+  await runPost({ env: postEnv(env), fetchImpl: f, exec });
+  assert.equal(f.posts()[1].body.entries[0].sensor.state, 'running');
 });
 
 test('post: the agent does not exit after the job-end signal: warning, report still sent', async () => {

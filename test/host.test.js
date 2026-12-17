@@ -69,6 +69,10 @@ test('endScript: a stop request (no restart), a 5 s wait, key and staging leftov
   assert.ok(rmAt < s.indexOf('systemctl stop --no-block armo-sensor armo-sensor-mirror'));
   // Work-folder copies go by relative name, only in the pinned real folder.
   assert.match(s, /if cd -P -- "\$D" 2>\/dev\/null && \[ "\$\(pwd -P\)" = "\$D" \]; then rm -f key agent.env; fi/);
+  // One fresh reading of the unit before the stop request (the mirror's copy can be 2 s old).
+  const readAt = s.indexOf('| put unit.final');
+  assert.ok(readAt > 0 && readAt < stopAt);
+  assert.match(s, /if s=\$\(systemctl show armo-sensor -p ActiveState [^\n]*\) && \[ -n "\$s" \]; then/);
 });
 test('root writes into the work folder go through put (no write through a planted link)', () => {
   const scripts = [host.startScript('/w'), host.mirrorScript(), host.endScript('/w', 5)];
@@ -84,6 +88,122 @@ test('root writes into the work folder go through put (no write through a plante
   }
   assert.match(host.mirrorScript(), /\| put unit.state/);
   assert.match(host.endScript('/w', 5), /\| put end.result/);
+  assert.match(host.startScript('/w'), /unit\.state unit\.final status\.json/);
+});
+
+// Runs the mirror loop with stub systemctl and sleep; the stub sleep logs its
+// argument and stops the loop after `rounds` rounds. Returns the sleeps.
+function mirrorSleeps(statusJson, rounds, prepareWorkDir, systemctlBody, extraBin) {
+  const { execFileSync } = require('node:child_process');
+  const d = fs.realpathSync(tmp());
+  if (prepareWorkDir) prepareWorkDir(d);
+  const run = fs.realpathSync(tmp());
+  const bin = fs.realpathSync(tmp());
+  const log = path.join(bin, 'sleeps');
+  if (statusJson !== undefined) fs.writeFileSync(path.join(run, 'status.json'), statusJson);
+  fs.writeFileSync(path.join(bin, 'systemctl'), systemctlBody || '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  fs.writeFileSync(
+    path.join(bin, 'sleep'),
+    `#!/bin/sh\necho "$1" >> ${log}\n[ "$(wc -l < ${log})" -ge ${rounds} ] && kill $PPID\nexit 0\n`,
+    { mode: 0o755 },
+  );
+  const script = path.join(bin, 'mirror.sh');
+  fs.writeFileSync(script, host.mirrorScript({ runDir: run, logFile: path.join(run, 'agent.log') }));
+  try {
+    // dash, as /bin/sh in production on Ubuntu: bash differs in test -nt
+    // (true when the marker is missing). /bin/sh where dash is not installed.
+    const sh = fs.existsSync('/usr/bin/dash') ? '/usr/bin/dash' : '/bin/sh';
+    execFileSync(sh, [script, d], {
+      env: { ...process.env, PATH: `${extraBin ? extraBin + ':' : ''}${bin}:${process.env.PATH}` },
+      stdio: 'ignore',
+      timeout: 10000,
+    });
+  } catch (err) {
+    // The stub ends the loop with a signal.
+  }
+  const copied = fs.existsSync(path.join(d, 'status.json')) ? fs.readFileSync(path.join(d, 'status.json'), 'utf8') : undefined;
+  const unitState = fs.existsSync(path.join(d, 'unit.state')) ? fs.readFileSync(path.join(d, 'unit.state'), 'utf8') : undefined;
+  return { sleeps: fs.readFileSync(log, 'utf8').trim().split('\n'), copied, unitState };
+}
+
+test('mirror: every 0.1 s during the start, every 2 s once the state is final', () => {
+  assert.deepEqual(mirrorSleeps(undefined, 3).sleeps, ['0.1', '0.1', '0.1']);
+  const starting = mirrorSleeps('{"state":"starting"}', 3);
+  assert.deepEqual(starting.sleeps, ['0.1', '0.1', '0.1']);
+  assert.equal(starting.copied, '{"state":"starting"}');
+  const ready = mirrorSleeps('{"state":"ready","readyAt":"x"}', 2);
+  assert.deepEqual(ready.sleeps, ['2', '2']);
+  assert.equal(ready.copied, '{"state":"ready","readyAt":"x"}');
+  assert.deepEqual(mirrorSleeps('{"state": "error","error":"probes-failed"}', 2).sleeps, ['2', '2']);
+});
+
+test('mirror: unit.state is written only when the reading changes', () => {
+  // awk runs only when unit.state is written; the stub logs each call.
+  // The stub systemctl reports a restart from its third call on.
+  const extra = fs.realpathSync(tmp());
+  const sc = `#!/bin/sh\necho x >> ${extra}/calls\nif [ "$(wc -l < ${extra}/calls)" -ge 3 ]; then printf 'ActiveState=active\\nNRestarts=1\\n'; else printf 'ActiveState=active\\nNRestarts=0\\n'; fi\n`;
+  fs.writeFileSync(path.join(extra, 'awk'), `#!/bin/sh\necho x >> ${extra}/writes\necho 1\n`, { mode: 0o755 });
+  const r = mirrorSleeps('{"state":"ready","readyAt":"x"}', 5, undefined, sc, extra);
+  const lines = (f) => fs.readFileSync(path.join(extra, f), 'utf8').trim().split('\n').length;
+  assert.equal(lines('calls'), 5);
+  assert.equal(lines('writes'), 2);
+  assert.match(r.unitState, /NRestarts=1/);
+});
+
+test('mirror: a fast round forks no systemctl; every fifth round is a full round', () => {
+  const src = host.mirrorScript();
+  assert.match(src, /if \[ "\$n" -ge 300 \] \|\| \[ \$\(\(n % 5\)\) -eq 0 \]; then\n {4}if s=\$\(systemctl show/);
+  assert.match(src, /\[ ! -e '\/run\/armo\/runner-sensor\/\.status\.mirrored' \] \|\| \[ '\/run\/armo\/runner-sensor\/status\.json' -nt '\/run\/armo\/runner-sensor\/\.status\.mirrored' \]/);
+});
+
+test('mirror: a planted future-time copy in the work folder does not stop the copy', () => {
+  const r = mirrorSleeps('{"state":"ready","readyAt":"x"}', 2, (d) => {
+    const p = path.join(d, 'status.json');
+    fs.writeFileSync(p, '{"state":"starting"}');
+    const future = new Date(Date.now() + 3600 * 1000);
+    fs.utimesSync(p, future, future);
+  });
+  assert.equal(r.copied, '{"state":"ready","readyAt":"x"}');
+});
+
+test('mirror and start scripts never set a file time (the agent alerts on touch)', () => {
+  for (const src of [host.mirrorScript(), host.startScript('/w'), host.endScript('/w', 5)]) {
+    assert.ok(!/\btouch\b/.test(src), src);
+  }
+});
+
+test('mirror: a status written after the first copy is copied too', () => {
+  const { execFileSync } = require('node:child_process');
+  const d = fs.realpathSync(tmp());
+  const run = fs.realpathSync(tmp());
+  const bin = fs.realpathSync(tmp());
+  fs.writeFileSync(path.join(run, 'status.json'), '{"state":"starting"}');
+  fs.writeFileSync(path.join(bin, 'systemctl'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  // The stub sleep writes ready after the first round and ends the loop after the third.
+  const log = path.join(bin, 'sleeps');
+  fs.writeFileSync(
+    path.join(bin, 'sleep'),
+    `#!/bin/sh\necho x >> ${log}\nn=$(wc -l < ${log})\n` +
+      `[ "$n" -eq 1 ] && { /bin/sleep 0.02; printf '{"state":"ready"}' > ${run}/status.json; }\n` +
+      `[ "$n" -ge 3 ] && kill $PPID\nexit 0\n`,
+    { mode: 0o755 },
+  );
+  const script = path.join(bin, 'mirror.sh');
+  fs.writeFileSync(script, host.mirrorScript({ runDir: run, logFile: path.join(run, 'agent.log') }));
+  const sh = fs.existsSync('/usr/bin/dash') ? '/usr/bin/dash' : '/bin/sh';
+  try {
+    execFileSync(sh, [script, d], { env: { ...process.env, PATH: `${bin}:${process.env.PATH}` }, stdio: 'ignore', timeout: 10000 });
+  } catch (err) {
+    // The stub ends the loop with a signal.
+  }
+  assert.equal(fs.readFileSync(path.join(d, 'status.json'), 'utf8'), '{"state":"ready"}');
+});
+
+test('mirror: never opens a file in the work folder as root (a planted link or FIFO)', () => {
+  const src = host.mirrorScript();
+  // Only test -e / -nt (a stat) may name "$D/..."; no read of it.
+  assert.ok(!/(grep|cat|head|<)[^\n]*"\$D\//.test(src), src);
+  assert.match(src, /grep -qE [^\n]* '\/run\/[^']*\/status\.json' 2>\/dev\/null/);
 });
 
 test('writeWorkFiles: key and env 0600, never in the scripts', () => {

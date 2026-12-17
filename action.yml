@@ -38,9 +38,11 @@ inputs:
     default: 'false'
 outputs:
   status:
-    description: protected, not-protected or skipped.
+    description: protected, partially-protected (the sensor runs, but some signals do not work), not-protected or skipped.
   reason:
-    description: The reason code when not protected.
+    description: The reason code when not protected or partially protected (signals-missing).
+  missing-signals:
+    description: With partially-protected, the signals that do not work, separated by ", " (for example "open, dns").
   unit-id:
     description: The ID of this job's monitored unit.
 runs:

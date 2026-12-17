@@ -125,7 +125,7 @@ function startScript(hd, binSha) {
     `mv -fT "$S/agent.env" ${ENV_FILE}`,
     `mv -fT "$S/mirror.sh" ${RUN_DIR}/mirror.sh`,
     'rmdir "$S"',
-    `rm -f ${RUN_DIR}/status.json ${LOG_FILE} unit.state status.json log-ready end.result`,
+    `rm -f ${RUN_DIR}/status.json ${RUN_DIR}/.status.mirrored ${LOG_FILE} unit.state unit.final status.json log-ready end.result`,
     't3=$(ms)',
     // Restart after a crash, not after the job-end signal (SIGUSR1). No
     // --collect: a failed unit stays loaded, so its exit status and restart
@@ -157,28 +157,67 @@ function readStartTimes(dir, fsx) {
   }
 }
 
-// Copies the unit state, the status file and a "log ready" marker into $1,
-// twice a second. Root-owned copy under /run, so job steps cannot change it.
-function mirrorScript() {
+// Copies the unit state, the status file and a "log ready" marker into $1.
+// Root-owned copy under /run, so job steps cannot change it.
+// During the start (until the status file holds a final state, ready or
+// error, or for MIRROR_FAST_ROUNDS rounds) a round runs every 0.1 s, so the
+// action sees ready soon after the agent writes it. Such a round only checks
+// with the shell's own -nt test whether the status file changed, and copies
+// it if so: the agent starts on 2 vCPUs, and a full round forks about 8
+// processes. Every fifth round, and every round after the start (one every
+// 2 s), is a full round: the unit state and the "log ready" marker too.
+const MIRROR_FAST_ROUNDS = 300;
+// After the start, one round every 2 s. Each round forks processes, and the
+// agent handles every process start and file open as an event, so a 0.5 s
+// loop made about 30 % of the agent's events in a build (2026-12-16 profile).
+const MIRROR_SLOW_SEC = 2;
+// One reading of the agent unit, in the format readUnitState reads.
+// ExecMainStartTimestampMonotonic: when the current agent process started
+// (after a restart: the restart time), in microseconds since boot. UptimeUs
+// and NowMs are taken with the reading, so a file that is not rewritten
+// still dates the last restart.
+const UNIT_SHOW = `systemctl show ${UNIT} -p ActiveState -p SubState -p NRestarts -p MainPID -p ExecMainStatus -p ExecMainCode -p ExecMainStartTimestampMonotonic 2>/dev/null`;
+const UNIT_PUT = (name) => `{ printf '%s\\n' "$s"; echo "UptimeUs=$(awk '{printf "%.0f", $1*1000000}' /proc/uptime)"; echo "NowMs=$(date +%s%3N)"; } | put ${name}`;
+function mirrorScript(opts = {}) {
+  const runDir = opts.runDir || RUN_DIR;
+  const logFile = opts.logFile || LOG_FILE;
   return [
     'D="$1"',
     PUT,
+    'n=0',
+    'last=',
     'while :; do',
-    // ExecMainStartTimestampMonotonic: when the current agent process started
-    // (after a restart: the restart time), in microseconds since boot.
+    `  if [ "$n" -ge ${MIRROR_FAST_ROUNDS} ] || [ $((n % 5)) -eq 0 ]; then`,
     // Only a successful reading replaces unit.state: a failed systemctl call
-    // must not look like a stopped unit.
-    `  if s=$(systemctl show ${UNIT} -p ActiveState -p SubState -p NRestarts -p MainPID -p ExecMainStatus -p ExecMainCode -p ExecMainStartTimestampMonotonic 2>/dev/null) && [ -n "$s" ]; then ` +
-      `{ printf '%s\\n' "$s"; echo "UptimeUs=$(awk '{printf "%.0f", $1*1000000}' /proc/uptime)"; echo "NowMs=$(date +%s%3N)"; } | put unit.state; fi`,
-    `  if [ -f ${RUN_DIR}/status.json ]; then put status.json < ${RUN_DIR}/status.json; fi`,
-    `  if [ ! -e "$D/log-ready" ] && grep -qF ${shq(READY_LINE)} ${LOG_FILE} 2>/dev/null; then : | put log-ready; fi`,
-    '  sleep 0.5',
+    // must not look like a stopped unit. Written only when the reading changes.
+    `    if s=$(${UNIT_SHOW}) && [ -n "$s" ] && [ "$s" != "$last" ]; then last=$s; ${UNIT_PUT('unit.state')}; fi`,
+    `    if [ ! -e "$D/log-ready" ] && grep -qF ${shq(READY_LINE)} ${shq(logFile)} 2>/dev/null; then : | put log-ready; fi`,
+    '  fi',
+    // Copy when the source is newer than a root-owned marker under the run
+    // folder, never than the copy: job steps control $D and could give the
+    // copy a future time to stop all later copies. The missing marker needs
+    // its own test: in dash (/bin/sh on Ubuntu) -nt is false when a file is
+    // missing. The marker is written (time: now) before the copy, so a write
+    // during the copy is copied in the next round, unless it gets the same
+    // file time (the kernel's file clock steps every few ms; the agent
+    // writes starting and ready seconds apart). A plain write, not touch -r:
+    // setting a file time explicitly raises the agent's touch alert.
+    `  if [ -f ${shq(runDir + '/status.json')} ] && { [ ! -e ${shq(runDir + '/.status.mirrored')} ] || [ ${shq(runDir + '/status.json')} -nt ${shq(runDir + '/.status.mirrored')} ]; }; then`,
+    `    : > ${shq(runDir + '/.status.mirrored')}`,
+    `    put status.json < ${shq(runDir + '/status.json')}`,
+    // Read the root-owned source, never the copy: job steps control $D, so a
+    // planted link or FIFO there must not be opened as root.
+    `    if [ "$n" -lt ${MIRROR_FAST_ROUNDS} ] && grep -qE '"state": *"(ready|error)"' ${shq(runDir + '/status.json')} 2>/dev/null; then n=${MIRROR_FAST_ROUNDS}; fi`,
+    '  fi',
+    `  if [ "$n" -lt ${MIRROR_FAST_ROUNDS} ]; then n=$((n+1)); sleep 0.1; else sleep ${MIRROR_SLOW_SEC}; fi`,
     'done',
     '',
   ].join('\n');
 }
 
-// The end script: a stop request (systemd sends the job-end signal SIGUSR1
+// The end script: one fresh reading of the agent unit into unit.final (the
+// mirror's copy can be up to 2 s old, so a crash right before the job end
+// would still read as running), a stop request (systemd sends the job-end signal SIGUSR1
 // and never restarts a stopped unit), a wait of up to waitSec for the last
 // flush, then the key and any staging folder of a killed start are deleted
 // and both units stopped. Idempotent: it also runs after a start that failed
@@ -192,6 +231,8 @@ function endScript(hd, waitSec) {
     PUT,
     // Relative names in the pinned work folder; a moved folder only skips this.
     `if ${PIN}; then rm -f key agent.env; fi`,
+    // Before the stop request, so the reading shows the unit as the job left it.
+    `if s=$(${UNIT_SHOW}) && [ -n "$s" ]; then ${UNIT_PUT('unit.final')}; fi`,
     `systemctl stop --no-block ${UNIT} 2>/dev/null || true`,
     'i=0',
     `while ${busy} && [ "$i" -lt ${tenths} ]; do sleep 0.1; i=$((i+1)); done`,
@@ -443,10 +484,11 @@ function launcherRunner(api, { image, hostDir, workDir, arch, now }) {
 
 // ---- Reading the mirror ----------------------------------------------------
 
-function readUnitState(dir, fsx) {
+// name: unit.state (the mirror's copy) or unit.final (the end script's reading).
+function readUnitState(dir, fsx, name = 'unit.state') {
   try {
     const out = {};
-    for (const line of String((fsx || fs).readFileSync(path.join(dir, 'unit.state'), 'utf8')).split('\n')) {
+    for (const line of String((fsx || fs).readFileSync(path.join(dir, name), 'utf8')).split('\n')) {
       const i = line.indexOf('=');
       if (i > 0) out[line.slice(0, i)] = line.slice(i + 1).trim();
     }
@@ -492,7 +534,8 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 async function waitReady(dir, { deadlineAt, pollMs }, fsx, nowFn) {
   const now = nowFn || Date.now;
   const start = now();
-  const poll = pollMs || 250;
+  // The mirror copies the files every 0.1 s during the start (mirrorScript).
+  const poll = pollMs || 100;
   let everActive = false;
   for (;;) {
     const unit = readUnitState(dir, fsx);

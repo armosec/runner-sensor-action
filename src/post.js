@@ -56,6 +56,17 @@ function sensorState(launch, savedReason, found) {
   return withRestarts({ state: 'never-started', reason: savedReason || 'unknown' });
 }
 
+// The report's sensor state describes the job, and the post step takes it
+// from a reading made right before the job-end stop. So "running" means "ran until the job end", not
+// "still runs": the log line must not say "running" after the sensor exited.
+const REPORT_WORDS = {
+  running: 'the sensor ran until the job end',
+  // Also a probe failure while the unit still ran: monitoring ended, the unit may not have.
+  exited: 'monitoring ended before the job end',
+  'never-started': 'the sensor did not start',
+  'not-launched': 'the sensor was not launched',
+};
+
 function summaryFor(s) {
   const lines = [];
   if (s.state === 'never-started') {
@@ -143,6 +154,17 @@ async function runPost(deps) {
         const endPath = host.writeScript(workDir, 'end.sh', host.endScript(hostDir, FLUSH_WAIT_SEC));
         const ran = await runner.runScript(endPath, Math.min((FLUSH_WAIT_SEC + 5) * 1000, left()));
         const end = host.readEndResult(workDir, d.fsx);
+        // The mirror's unit state can be up to 2 s old. The end script read
+        // the unit again right before the stop: a sensor that crashed in the
+        // last seconds of the job is not reported as running.
+        if (ran.ok && s.state === 'running') {
+          const fresh = host.readUnitState(workDir, d.fsx, 'unit.final');
+          // activating or deactivating: inside an automatic restart, not a
+          // final stop, so it still ran; the reading adds a late restart.
+          const restarting = fresh && (fresh.state === 'activating' || fresh.state === 'deactivating');
+          const unit = restarting ? Object.assign({}, fresh, { active: true }) : fresh;
+          if (unit) s = sensorState(launch, gh.getState('sensor-reason', env), Object.assign({}, found, { unit }));
+        }
         if (!ran.ok) gh.warning(`ARMO: the job-end step failed (${ran.detail}). The last events can be lost, and the key file may remain until the runner is discarded.`);
         else if (end && end.exited && s.state === 'running') gh.info(`ARMO: sensor sent its last events and exited (${(end.waitedMs / 1000).toFixed(1)} s).`);
         else if (end && !end.exited) gh.warning('ARMO: the sensor did not exit within 5 s of the job-end signal. The last events can be lost.');
@@ -176,7 +198,7 @@ async function runPost(deps) {
   // The report keeps at least 3 s even when the job end was slow.
   const sendMs = Math.max(3000, Math.min(report.TOTAL_TIME_LIMIT_MS, deadlineAt - d.now()));
   const res = await report.send({ receiverUrl, customerGuid, accessKey, message: msg, fetchImpl: d.fetchImpl, timeLimitMs: sendMs });
-  if (res.ok) gh.info(`ARMO: job end report sent (sensor ${s.state}).`);
+  if (res.ok) gh.info(`ARMO: job end report sent (${REPORT_WORDS[s.state] || `sensor ${s.state}`}).`);
   else gh.warning(`ARMO: the job end report failed (${res.error}).`);
   return { sent: res.ok, sensor: s };
 }

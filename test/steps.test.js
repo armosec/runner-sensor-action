@@ -19,7 +19,10 @@ function plainHost(env, host) {
         if (host && host.start === false) return false;
         hostWrites(workDir(env), host);
       }
-      if (p.endsWith('end.sh')) fs.writeFileSync(path.join(workDir(env), 'end.result'), host && host.endTimeout ? 'timeout\n' : 'exited 7\n');
+      if (p.endsWith('end.sh')) {
+        if (host && host.final) fs.writeFileSync(path.join(workDir(env), 'unit.final'), host.final);
+        fs.writeFileSync(path.join(workDir(env), 'end.result'), host && host.endTimeout ? 'timeout\n' : 'exited 7\n');
+      }
       return true;
     },
   });
@@ -358,6 +361,36 @@ test('start-up deadline: start-timeout; post reports never-started', async () =>
   assert.equal(readKv(env.GITHUB_OUTPUT).reason, 'start-timeout');
   await runPost({ env: postEnv(env), fetchImpl: f, exec });
   assert.deepEqual(f.posts()[1].body.entries[0].sensor, { state: 'never-started', reason: 'start-timeout' });
+});
+
+test('post: a crash after the last mirror round shows in the fresh reading of the end script', async () => {
+  const env = pkgEnv();
+  const f = fakeFetch([200]);
+  // The mirror's unit.state still says active; the end script reads failed.
+  const exec = plainHost(env, { final: 'ActiveState=failed\nSubState=failed\nNRestarts=0\nExecMainStatus=139\n' });
+  await runMain(deps(env, f, { exec }));
+  await runPost({ env: postEnv(env), fetchImpl: f, exec });
+  assert.deepEqual(f.posts()[1].body.entries[0].sensor, { state: 'exited', exitCode: 139, reason: 'sensor-exited' });
+});
+
+test('post: a sensor inside an automatic restart at the job end is running with its restart', async () => {
+  const env = pkgEnv();
+  const f = fakeFetch([200]);
+  const exec = plainHost(env, { final: 'ActiveState=activating\nSubState=auto-restart\nNRestarts=1\nExecMainStatus=139\n' });
+  await runMain(deps(env, f, { exec }));
+  await runPost({ env: postEnv(env), fetchImpl: f, exec });
+  const sensor = f.posts()[1].body.entries[0].sensor;
+  assert.equal(sensor.state, 'running');
+  assert.equal(sensor.restarts, 1);
+});
+
+test('post: a fresh reading that still says active keeps running', async () => {
+  const env = pkgEnv();
+  const f = fakeFetch([200]);
+  const exec = plainHost(env, { final: 'ActiveState=active\nSubState=running\nNRestarts=0\nExecMainStatus=0\n' });
+  await runMain(deps(env, f, { exec }));
+  await runPost({ env: postEnv(env), fetchImpl: f, exec });
+  assert.equal(f.posts()[1].body.entries[0].sensor.state, 'running');
 });
 
 test('post: the agent does not exit after the job-end signal: warning, report still sent', async () => {

@@ -69,6 +69,10 @@ test('endScript: a stop request (no restart), a 5 s wait, key and staging leftov
   assert.ok(rmAt < s.indexOf('systemctl stop --no-block armo-sensor armo-sensor-mirror'));
   // Work-folder copies go by relative name, only in the pinned real folder.
   assert.match(s, /if cd -P -- "\$D" 2>\/dev\/null && \[ "\$\(pwd -P\)" = "\$D" \]; then rm -f key agent.env; fi/);
+  // One fresh reading of the unit before the stop request (the mirror's copy can be 2 s old).
+  const readAt = s.indexOf('| put unit.final');
+  assert.ok(readAt > 0 && readAt < stopAt);
+  assert.match(s, /if s=\$\(systemctl show armo-sensor -p ActiveState [^\n]*\) && \[ -n "\$s" \]; then/);
 });
 test('root writes into the work folder go through put (no write through a planted link)', () => {
   const scripts = [host.startScript('/w'), host.mirrorScript(), host.endScript('/w', 5)];
@@ -84,6 +88,7 @@ test('root writes into the work folder go through put (no write through a plante
   }
   assert.match(host.mirrorScript(), /\| put unit.state/);
   assert.match(host.endScript('/w', 5), /\| put end.result/);
+  assert.match(host.startScript('/w'), /unit\.state unit\.final status\.json/);
 });
 
 // Runs the mirror loop with stub systemctl and sleep; the stub sleep logs its

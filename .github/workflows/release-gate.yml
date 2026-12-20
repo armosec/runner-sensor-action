@@ -16,8 +16,10 @@
 # file of the pull request, so the check trusts authors with write access. A fork gets no secret,
 # so a fork pull request that changes the pin fails.
 #
-# Maintainers: the secret GATE_TOKEN gives Actions read and write on TEST_REPO only, and
-# "release-gate" (the job name) is a required check on main.
+# Maintainers: an org GitHub App with Actions read and write, installed on TEST_REPO only, gives
+# the token. Its ID is the variable GATE_APP_ID and its private key the secret GATE_APP_KEY. Each
+# run makes a token that lasts one hour and reaches TEST_REPO only. "release-gate" (the job name)
+# is a required check on main.
 name: release-gate
 on:
   pull_request:
@@ -63,15 +65,25 @@ jobs:
             echo "tag=$tag" >> "$GITHUB_OUTPUT"
             echo "run=true" >> "$GITHUB_OUTPUT"
           fi
+      - name: Make a token for the test repository
+        if: steps.pin.outputs.run == 'true'
+        id: app-token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          app-id: ${{ vars.GATE_APP_ID }}
+          private-key: ${{ secrets.GATE_APP_KEY }}
+          owner: armosec
+          repositories: github-hosted-runners-test
+          permission-actions: write
       - name: Start the coverage gate with the new sensor
         if: steps.pin.outputs.run == 'true'
         # The token is visible to this step only, not to the checkout step.
         env:
-          GH_TOKEN: ${{ secrets.GATE_TOKEN }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
           TEST_REPO: armosec/github-hosted-runners-test
           TAG: ${{ steps.pin.outputs.tag }}
         run: |
-          [ -n "$GH_TOKEN" ] || { echo "the secret GATE_TOKEN is not set" >&2; exit 1; }
+          [ -n "$GH_TOKEN" ] || { echo "no token for the test repository: check GATE_APP_ID and GATE_APP_KEY" >&2; exit 1; }
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "bad tag $TAG" >&2; exit 1; }
           # The gate must test the package that this commit pins, on both CPU types.
           for arch in x64 arm64; do

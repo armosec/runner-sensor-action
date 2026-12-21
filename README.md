@@ -41,6 +41,7 @@ sure that even a problem outside the action's code cannot fail or hold the job.
 | `account-id` | - | ARMO account ID |
 | `api-url` | `api.armosec.io` | ARMO API host of your region. Only ARMO API hosts are allowed |
 | `enabled` | `true` | `false` turns the sensor off and still reports that the step ran |
+| `allow-self-hosted` | `false` | Experimental. `true` also starts the sensor on a self-hosted Linux runner (see Supported runners) |
 | `start-timeout` | `45` | Seconds for the whole step, including the wait until the sensor is ready |
 | `check-run-id` | the job's ID | Leave the default |
 | `sensor-package`, `sensor-package-sha256`, `key-in-env` | - | Advanced, for ARMO support. Do not set |

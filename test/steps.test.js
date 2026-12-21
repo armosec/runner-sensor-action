@@ -351,6 +351,14 @@ test('unsupported runner and enabled: false', async () => {
   assert.equal(off.launch, 'skipped-disabled');
 });
 
+test('self-hosted runner: skipped by default, started with allow-self-hosted', async () => {
+  const skipped = await runMain(deps(jobEnv({ RUNNER_ENVIRONMENT: 'self-hosted' }), fakeFetch([200]), { exec: fakeExec() }));
+  assert.equal(skipped.launch, 'skipped-unsupported');
+  const env = pkgEnv({ RUNNER_ENVIRONMENT: 'self-hosted', 'INPUT_ALLOW-SELF-HOSTED': 'true' });
+  const r = await runMain(deps(env, fakeFetch([200]), { exec: plainHost(env) }));
+  assert.equal(r.started, true);
+});
+
 test('start-up deadline: start-timeout; post reports never-started', async () => {
   const env = pkgEnv({ 'INPUT_START-TIMEOUT': '5' });
   const f = fakeFetch([200]);

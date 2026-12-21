@@ -53,6 +53,10 @@ GitHub-hosted Linux runners, x64 and arm64. Plain jobs need `sudo` (standard on 
 runners). `container:` jobs need the Docker socket (GitHub mounts it); the job image can be any
 image. The action skips Windows, macOS, self-hosted runners and `ubuntu-slim` (the
 single-CPU container runner), with a notice.
+
+Self-hosted Linux runners are experimental: set `allow-self-hosted: true`. The runner needs the
+same things as a hosted one: passwordless `sudo` and systemd for a plain job, or the Docker socket
+for a `container:` job.
 When the action cannot start the sensor, the job shows "not monitored" with the reason.
 
 GitHub runs no JavaScript action in two kinds of `container:` jobs, so this step cannot run there:

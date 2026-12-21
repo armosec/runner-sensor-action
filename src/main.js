@@ -98,6 +98,7 @@ async function runMain(deps) {
 
   const apiUrl = gh.getInput('api-url', env) || 'api.armosec.io';
   const enabled = gh.getBooleanInput('enabled', true, env);
+  const allowSelfHosted = gh.getBooleanInput('allow-self-hosted', false, env);
   const timeoutSec = startTimeout(gh.getInput('start-timeout', env));
   const deadlineAt = startedMs + timeoutSec * 1000;
   const left = () => Math.max(1000, deadlineAt - d.now());
@@ -142,7 +143,7 @@ async function runMain(deps) {
   if (!enabled) {
     skip = { reason: 'skipped-disabled', detail: 'the workflow turned it off (enabled: false)' };
   } else {
-    const det = identity.detectRunner(env, d.facts);
+    const det = identity.detectRunner(env, d.facts, allowSelfHosted);
     if (!det.supported) {
       skip = { reason: 'skipped-unsupported', detail: det.detail };
     } else if (jobInContainer && !socket) {

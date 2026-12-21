@@ -96,8 +96,9 @@ not protected. It fails too when its tag is not the tag that `sensor-artifact.js
 pins on that commit. The same job (`release-gate`) also runs on every pull request to main, so the
 required check never waits on a pull request that the pin workflow did not open: it passes at once
 when `sensor-artifact.json` is the same as on the base branch, and runs the gate when the pull
-request changes it. It needs a repository secret with access to the test repository
-and the required check `release-gate` on main.
+request changes it. It needs an org GitHub App with Actions read and write on the test repository
+only (variable `GATE_APP_ID`, secret `GATE_APP_KEY`); each run makes a one-hour token from it with
+`actions/create-github-app-token`. It also needs the required check `release-gate` on main.
 
 ## Liveness
 

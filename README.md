@@ -51,7 +51,7 @@ Outputs: `status` (`protected`, `partially-protected`, `not-protected`, `skipped
 
 GitHub-hosted Linux runners, x64 and arm64. Plain jobs need `sudo` (standard on hosted
 runners). `container:` jobs need the Docker socket (GitHub mounts it); the job image can be any
-image. The action skips Windows, macOS, self-hosted runners and `ubuntu-slim` (the
+image. The action skips Windows, macOS, self-hosted runners (unless `allow-self-hosted` is true) and `ubuntu-slim` (the
 single-CPU container runner), with a notice.
 
 Self-hosted Linux runners are experimental: set `allow-self-hosted: true`. The runner needs the

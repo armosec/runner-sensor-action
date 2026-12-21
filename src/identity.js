@@ -65,8 +65,8 @@ function detectRunner(env, facts, allowSelfHosted = false) {
   if (platform !== 'linux') {
     return { supported: false, detail: `runner OS ${env.RUNNER_OS || platform} is not supported` };
   }
-  // Exactly github-hosted: an unset value is not proof of a hosted runner.
   if (allowSelfHosted && env.RUNNER_ENVIRONMENT === 'self-hosted') return { supported: true };
+  // Exactly github-hosted: an unset value is not proof of a hosted runner.
   if (env.RUNNER_ENVIRONMENT !== 'github-hosted') {
     return {
       supported: false,

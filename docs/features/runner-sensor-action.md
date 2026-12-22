@@ -155,14 +155,15 @@ an ARMO host, both over https, with no redirect. One try and one retry inside 10
 The ARMO node-agent monitors runner pods from the node, in Kubernetes mode and in dind mode. A
 second sensor would raise a second incident for each attack, so the step starts none. It only
 checks if the node-agent is installed (`src/cluster.js`): a self-hosted Linux runner with
-`KUBERNETES_SERVICE_HOST` looks up `node-agent.kubescape.svc`, the Service that the ARMO Helm
-chart creates with the node-agent. This needs no permission in the cluster.
+`KUBERNETES_SERVICE_HOST` asks the cluster DNS for `node-agent.kubescape.svc.<cluster domain>`, the
+Service that the ARMO Helm chart creates with the node-agent. The cluster domain comes from the
+search list in `/etc/resolv.conf`. This needs no permission in the cluster.
 
 | Lookup | `status` | `reason` |
 |---|---|---|
 | The name exists | `skipped` | `node-agent` |
 | DNS says that it does not | `skipped` | `node-agent-not-found` |
-| No clear answer in 3 s, or the DNS server answers every name | `skipped` | `node-agent-unknown` |
+| No clear answer in a few seconds, or the pod does not use the cluster DNS | `skipped` | `node-agent-unknown` |
 
 The notice and the job summary say which one it is. The check says that the node-agent is
 installed, not that it monitors this job: the node-agent reports each job itself, and ARMO shows
@@ -170,6 +171,8 @@ that coverage. The `launch` message stays `skipped-unsupported`, which does not 
 
 Limits: a node-agent in a namespace other than `kubescape` is `node-agent-not-found`; one that is
 installed but down, or that excludes the runner's namespace or node, is still `node-agent`.
+A `container:` job in dind mode runs in a Docker container that does not get the cluster's variables,
+so it gets the notice for other self-hosted runners, with no `reason`.
 
 ## Known limits
 

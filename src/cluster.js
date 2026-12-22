@@ -2,45 +2,36 @@
 // A runner pod on Kubernetes (Actions Runner Controller): the ARMO node-agent monitors it from
 // the node, so the step starts no sensor. This file finds out if the node-agent is installed.
 
-const crypto = require('node:crypto');
 const dns = require('node:dns');
+const fs = require('node:fs');
 
 // The Service that the ARMO Helm chart creates with the node-agent, in its default namespace.
-const NAMESPACE_SUFFIX = 'kubescape.svc';
-const LOOKUP_TIMEOUT_MS = 3000;
+const SERVICE = 'node-agent.kubescape';
+const QUERY = { timeout: 1000, tries: 2 };
 
 function isKubernetesRunner(env, platform) {
   return platform === 'linux' && env.RUNNER_ENVIRONMENT === 'self-hosted' && Boolean(env.KUBERNETES_SERVICE_HOST);
 }
 
-// true: the name exists. false: DNS says it does not. undefined: no clear answer.
-async function nameExists(name, lookup, timeoutMs) {
-  let timer;
-  try {
-    await Promise.race([
-      lookup(name),
-      new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error('timeout')), timeoutMs);
-      }),
-    ]);
-    return true;
-  } catch (err) {
-    return err && err.code === 'ENOTFOUND' ? false : undefined;
-  } finally {
-    clearTimeout(timer);
-  }
+// "svc.cluster.local", from the pod's DNS search list. '' when the pod does not use the cluster DNS.
+function serviceDomain(resolvConf) {
+  const line = resolvConf.split('\n').filter((l) => /^search\s/.test(l)).pop() || '';
+  return line.trim().split(/\s+/).slice(1).find((d) => d.startsWith('svc.')) || '';
 }
 
-// Looks up the node-agent's Service. This needs no permission in the cluster. A name that cannot
-// exist is looked up too: when it "exists", the DNS server answers every name and proves nothing.
-async function findNodeAgent({ lookup = dns.promises.lookup, timeoutMs = LOOKUP_TIMEOUT_MS } = {}) {
-  const control = `armo-check-${crypto.randomBytes(6).toString('hex')}`;
-  const [agent, any] = await Promise.all([
-    nameExists(`node-agent.${NAMESPACE_SUFFIX}`, lookup, timeoutMs),
-    nameExists(`${control}.${NAMESPACE_SUFFIX}`, lookup, timeoutMs),
-  ]);
-  if (agent !== true) return agent;
-  return any === false ? true : undefined;
+// true: the node-agent's Service exists. false: the cluster DNS says it does not. undefined: no
+// clear answer. This needs no permission in the cluster. The full name keeps the query inside the
+// cluster DNS, and the resolver's own time limit ends it (dns.lookup cannot be stopped).
+async function findNodeAgent({ readConf = () => fs.readFileSync('/etc/resolv.conf', 'utf8'), resolver = new dns.promises.Resolver(QUERY) } = {}) {
+  try {
+    const domain = serviceDomain(readConf());
+    if (!domain) return undefined;
+    await resolver.resolve4(`${SERVICE}.${domain}`);
+    return true;
+  } catch (err) {
+    if (err && err.code === 'ENODATA') return true; // the name exists, with an IPv6 address only
+    return err && err.code === 'ENOTFOUND' ? false : undefined;
+  }
 }
 
 // What the step tells the user, by the result of findNodeAgent.
@@ -55,8 +46,8 @@ function describe(found) {
   if (found === false) {
     return {
       reason: 'node-agent-not-found',
-      detail: 'this runner is a Kubernetes pod, and the ARMO node-agent was not found in the cluster (namespace kubescape). Install the ARMO Helm chart in the cluster to monitor its runners',
-      summary: ':warning: Not monitored by this step: this runner is a Kubernetes pod, and the ARMO node-agent was not found in the cluster (namespace `kubescape`). Install the ARMO Helm chart in the cluster to monitor its runners.',
+      detail: 'this runner is a Kubernetes pod, and the ARMO node-agent was not found in the cluster (namespace kubescape). Install the ARMO Helm chart in the cluster to monitor its runners. If it is installed in another namespace, ignore this message',
+      summary: ':warning: Not monitored by this step: this runner is a Kubernetes pod, and the ARMO node-agent was not found in the cluster (namespace `kubescape`). Install the ARMO Helm chart in the cluster to monitor its runners. If it is installed in another namespace, ignore this message.',
     };
   }
   return {
@@ -66,4 +57,4 @@ function describe(found) {
   };
 }
 
-module.exports = { isKubernetesRunner, findNodeAgent, describe };
+module.exports = { isKubernetesRunner, serviceDomain, findNodeAgent, describe };

@@ -53,8 +53,8 @@ GitHub-hosted Linux runners, x64 and arm64. Plain jobs need `sudo` (standard on 
 runners). `container:` jobs need the Docker socket (GitHub mounts it); the job image can be any
 image. The action skips Windows, macOS, self-hosted runners and `ubuntu-slim` (the
 single-CPU container runner), with a notice.
-On a runner pod in Kubernetes (Actions Runner Controller) the ARMO node-agent monitors the job, so
-the step starts no second sensor. It checks if the node-agent is installed in the cluster and says so:
+On a runner pod in Kubernetes (Actions Runner Controller) the step starts no sensor: the ARMO
+node-agent monitors runner pods from the node. The step checks if it is installed in the cluster:
 `status` is `skipped`, and `reason` is `node-agent`, `node-agent-not-found` or `node-agent-unknown`.
 When the action cannot start the sensor, the job shows "not monitored" with the reason.
 

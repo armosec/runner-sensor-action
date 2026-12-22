@@ -86,7 +86,7 @@ async function runMain(deps) {
       hostname: os.hostname,
       randomHex: undefined,
       now: Date.now,
-      lookup: undefined, // DNS lookup (runner pods on Kubernetes)
+      clusterDns: undefined, // DNS of the cluster (runner pods on Kubernetes)
     },
     deps || {},
   );
@@ -144,7 +144,7 @@ async function runMain(deps) {
   if (!enabled) {
     skip = { reason: 'skipped-disabled', detail: 'the workflow turned it off (enabled: false)' };
   } else if (cluster.isKubernetesRunner(env, (d.facts && d.facts.platform) || process.platform)) {
-    const c = cluster.describe(await cluster.findNodeAgent({ lookup: d.lookup }));
+    const c = cluster.describe(await cluster.findNodeAgent(d.clusterDns));
     skip = { reason: 'skipped-unsupported', detail: c.detail, outcome: c.reason, summary: c.summary };
   } else {
     const det = identity.detectRunner(env, d.facts);

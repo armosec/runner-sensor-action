@@ -26,6 +26,7 @@ const report = require('./report');
 const docker = require('./docker');
 const host = require('./host');
 const pkgmod = require('./package');
+const cluster = require('./cluster');
 const ctx = require('./context');
 
 const DISCOVERY_TIMEOUT_MS = 5000;
@@ -85,6 +86,7 @@ async function runMain(deps) {
       hostname: os.hostname,
       randomHex: undefined,
       now: Date.now,
+      lookup: undefined, // DNS lookup (runner pods on Kubernetes)
     },
     deps || {},
   );
@@ -141,6 +143,9 @@ async function runMain(deps) {
   const jobInContainer = d.inContainer();
   if (!enabled) {
     skip = { reason: 'skipped-disabled', detail: 'the workflow turned it off (enabled: false)' };
+  } else if (cluster.isKubernetesRunner(env, (d.facts && d.facts.platform) || process.platform)) {
+    const c = cluster.describe(await cluster.findNodeAgent({ lookup: d.lookup }));
+    skip = { reason: 'skipped-unsupported', detail: c.detail, outcome: c.reason, summary: c.summary };
   } else {
     const det = identity.detectRunner(env, d.facts);
     if (!det.supported) {
@@ -202,8 +207,10 @@ async function runMain(deps) {
   if (skip) {
     await launching;
     gh.saveState('launch', skip.reason, env);
-    outcome(env, 'skipped');
-    if (skip.reason === 'skipped-unsupported') gh.notice(`ARMO protection does not run on this runner: ${skip.detail}.`);
+    outcome(env, 'skipped', skip.outcome);
+    if (skip.summary) gh.addSummary(`### ARMO protection\n\n${skip.summary}\n`, env);
+    if (skip.outcome === 'node-agent') gh.notice(`ARMO: ${skip.detail}.`);
+    else if (skip.reason === 'skipped-unsupported') gh.notice(`ARMO protection does not run on this runner: ${skip.detail}.`);
     else gh.info(`ARMO: ${skip.detail}.`);
     return { launch: skip.reason };
   }

@@ -17,24 +17,23 @@ const host = require('./host');
 const CONTAINER = 'armo-sensor';
 const IMAGE = 'armo-sensor-launch:local';
 const AGENT = '/usr/sbin/host-agent';
-// As systemd's default start limit: this many quick exits in a row end it.
+// As systemd's default start limit: this many starts in this time end it.
 const START_LIMIT = 5;
 const START_LIMIT_SEC = 10;
 
 // True when the daemon behind the socket is the runner pod's own daemon, and not
 // the Docker of a node (a socket mounted from the node): the sensor must never
-// start outside its pod. The containers of a pod share the host name, and the
-// runner pod is named after the runner. `inJobContainer`: a `container:` job,
-// which has a host name of its own and no Kubernetes variables; there the daemon
-// must also say that it runs in a container.
+// start outside its pod. The daemon must say that it runs in a container, and
+// have the pod's host name (the containers of a pod share it, also with the
+// node's network, where it is the node's name). `inJobContainer`: a `container:`
+// job has a host name of its own; the runner pod is named after the runner.
 async function isPodDaemon(api, { hostname, runnerName, inJobContainer }, timeoutMs) {
   try {
     const res = await api.request('GET', '/info', { timeoutMs });
     if (res.status !== 200) return false;
     const info = JSON.parse(res.body.toString('utf8'));
-    if (!info.Name) return false;
-    if (!inJobContainer) return info.Name === hostname;
-    return info.Name === runnerName && /\(containerized\)$/.test(info.OperatingSystem || '');
+    return Boolean(info.Name) && info.Name === (inJobContainer ? runnerName : hostname) &&
+      /\(containerized\)$/.test(info.OperatingSystem || '');
   } catch (err) {
     return false;
   }
@@ -85,18 +84,18 @@ function superviseLines({ agent = AGENT, runDir = host.RUN_DIR, keyDir = host.KE
     'unit() { printf \'ActiveState=%s\\nNRestarts=%s\\nExecMainStatus=%s\\nExecMainStartTimestampMonotonic=%s\\nUptimeUs=%s\\nNowMs=%s000\\n\' "$st" "$restarts" "$code" "$started" "$(up)" "$(date +%s)" | put "$1"; }',
     // In the background with wait: TERM ends the wait at once.
     'nap() { sleep "$1" & wait $!; }',
-    'restarts=0; code=0; quick=0; stop=; last=; n=0',
+    'restarts=0; code=0; starts=1; stop=; last=; n=0',
     "trap 'stop=1' TERM",
-    'run',
+    'run; window=$started',
     't4=$(ms)',
     'echo "$t0 $t1 $t2 $t3 $t4" | put start.times',
     'while [ -z "$stop" ]; do',
     '  if [ "$st" = active ] && ! kill -0 "$pid" 2>/dev/null; then',
     '    wait "$pid"; code=$?',
-    `    if [ $(( ($(up) - started) / 1000000 )) -lt ${START_LIMIT_SEC} ]; then quick=$((quick+1)); else quick=0; fi`,
+    `    if [ $(( ($(up) - window) / 1000000 )) -ge ${START_LIMIT_SEC} ]; then window=$(up); starts=0; fi`,
     '    if [ "$code" -eq 0 ]; then st=inactive',
-    `    elif [ "$quick" -ge ${START_LIMIT} ]; then st=failed`,
-    '    else st=activating; unit unit.state; nap 1; [ -n "$stop" ] && break; restarts=$((restarts+1)); run; fi',
+    `    elif [ "$starts" -ge ${START_LIMIT} ]; then st=failed`,
+    '    else st=activating; unit unit.state; nap 1; [ -n "$stop" ] && break; restarts=$((restarts+1)); starts=$((starts+1)); run; fi',
     '  fi',
     '  if [ "$st $restarts" != "$last" ]; then last="$st $restarts"; unit unit.state; fi',
     // As in host.mirrorScript: read the root-owned source only.
@@ -121,16 +120,28 @@ function superviseLines({ agent = AGENT, runDir = host.RUN_DIR, keyDir = host.KE
   ];
 }
 
-// The dind image has busybox, and its nsenter runs through the image's own
-// loader, so the sensor's container needs no files: its image is empty.
-function containerBody(scriptPath, arch) {
+// Runs `sh <shArgs>` in the dind container. The dind image has busybox, and it
+// runs through the image's own loader, so the sensor's container needs no
+// files: its image is empty.
+// PID 1 must be the dind container's own. In a pod with hostPID it is the node's,
+// and with shareProcessNamespace the pod's pause container: exit 6, nothing runs.
+const ENTER = [
+  'l=$1; shift',
+  `b() { "$l" --library-path ${host.HOST_ROOT}/lib:${host.HOST_ROOT}/usr/lib ${host.HOST_ROOT}/bin/busybox "$@"; }`,
+  `if [ "$(b stat -c %d:%i /proc/1/root/)" != "$(b stat -c %d:%i ${host.HOST_ROOT}/)" ]; then echo "PID 1 is not in the dind container (hostPID or shareProcessNamespace)" >&2; exit 6; fi`,
+  // exec: the signals of the Docker API reach the script itself.
+  `exec "$l" --library-path ${host.HOST_ROOT}/lib:${host.HOST_ROOT}/usr/lib ${host.HOST_ROOT}/bin/busybox nsenter -t 1 -m -u -i -n -- /bin/sh "$@"`,
+].join('\n');
+
+function containerBody(shArgs, arch) {
   const cpu = arch === 'arm64' ? 'aarch64' : 'x86_64';
   const root = host.HOST_ROOT;
+  const loader = `${root}/lib/ld-musl-${cpu}.so.1`;
   return {
     Image: IMAGE,
     User: '0:0',
-    Entrypoint: [`${root}/lib/ld-musl-${cpu}.so.1`],
-    Cmd: ['--library-path', `${root}/lib:${root}/usr/lib`, `${root}/bin/busybox`, 'nsenter', '-t', '1', '-m', '-u', '-i', '-n', '--', '/bin/sh', scriptPath],
+    Entrypoint: [loader],
+    Cmd: ['--library-path', `${root}/lib:${root}/usr/lib`, `${root}/bin/busybox`, 'sh', '-c', ENTER, 'armo', loader, ...shArgs],
     HostConfig: {
       Privileged: true,
       PidMode: 'host',
@@ -159,6 +170,27 @@ function podRunner(api, { hostDir, workDir, arch, now = Date.now, pollMs = 100 }
     if (res.status !== want) throw new Error(`${what}: ${host.apiError(res)}`);
   }
 
+  async function start(shArgs, left) {
+    await mustBe(201, 'create', 'POST', `/containers/create?name=${CONTAINER}`, { json: containerBody(shArgs, arch), timeoutMs: left() });
+    await mustBe(204, 'start', 'POST', `/containers/${CONTAINER}/start`, { timeoutMs: left() });
+  }
+
+  // Deletes the key when podScript could not: its container was removed or
+  // stopped by force. Returns false when the key may still be there.
+  async function deleteKey(left) {
+    for (const f of ['key', 'agent.env']) fs.rmSync(path.join(workDir, f), { force: true });
+    await remove();
+    try {
+      await start(['-c', `rm -rf ${host.KEY_DIR} ${host.RUN_STAGE}.*`], left);
+      const res = await api.request('POST', `/containers/${CONTAINER}/wait`, { timeoutMs: left() });
+      return res.status === 200 && JSON.parse(res.body.toString('utf8')).StatusCode === 0;
+    } catch (err) {
+      return false;
+    } finally {
+      await remove();
+    }
+  }
+
   return {
     kind: 'pod',
     hostDir,
@@ -173,9 +205,7 @@ function podRunner(api, { hostDir, workDir, arch, now = Date.now, pollMs = 100 }
         await remove(); // an earlier start in the same job
         const [repo, tag] = IMAGE.split(':');
         await mustBe(200, 'image', 'POST', `/images/create?fromSrc=-&repo=${repo}&tag=${tag}`, { buffer: docker.tarOneFile('armo', 'armo\n'), timeoutMs: left() });
-        const body = containerBody(hostDir + scriptPath.slice(workDir.length), arch);
-        await mustBe(201, 'create', 'POST', `/containers/create?name=${CONTAINER}`, { json: body, timeoutMs: left() });
-        await mustBe(204, 'start', 'POST', `/containers/${CONTAINER}/start`, { timeoutMs: left() });
+        await start([hostDir + scriptPath.slice(workDir.length)], left);
         while (!fs.existsSync(timesFile)) {
           const c = await inspect(left());
           if (!c.running) {
@@ -189,27 +219,31 @@ function podRunner(api, { hostDir, workDir, arch, now = Date.now, pollMs = 100 }
         }
         return { ok: true };
       } catch (err) {
-        await remove();
+        await deleteKey(() => 3000);
         return { ok: false, detail: (err && (err.code || err.message)) || 'the Docker daemon failed' };
       }
     },
     // The job end: podScript sends the last events and deletes the key.
+    // `ran`: the sensor still ran when the job ended.
     async finish(timeoutMs) {
       const end = now() + timeoutMs;
       const left = () => Math.max(500, end - now());
+      let ran = false;
       try {
         const c = await inspect(left());
         if (!c.running) {
           // A job step stopped or removed the container: podScript wrote no
           // last state, and the state file still says "active".
           host.writeScript(workDir, 'unit.final', `ActiveState=failed\n${Number.isInteger(c.code) ? `ExecMainStatus=${c.code}\n` : ''}`);
-          return { ok: true };
+          return (await deleteKey(left)) ? { ok: true, ran } : { ok: false, ran, detail: 'the sensor container was gone, and the key file could not be deleted' };
         }
         await mustBe(204, 'stop', 'POST', `/containers/${CONTAINER}/kill?signal=SIGTERM`, { timeoutMs: left() });
+        ran = true;
         await mustBe(200, 'wait', 'POST', `/containers/${CONTAINER}/wait`, { timeoutMs: left() });
-        return { ok: true };
+        return { ok: true, ran };
       } catch (err) {
-        return { ok: false, detail: (err && (err.code || err.message)) || 'the Docker daemon failed' };
+        await deleteKey(() => 2000);
+        return { ok: false, ran, detail: (err && (err.code || err.message)) || 'the Docker daemon failed' };
       } finally {
         await remove();
       }

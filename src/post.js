@@ -169,6 +169,10 @@ async function runPost(deps) {
           const unit = restarting ? Object.assign({}, fresh, { active: true }) : fresh;
           if (unit) s = sensorState(launch, gh.getState('sensor-reason', env), Object.assign({}, found, { unit }));
         }
+        // The pod's Docker is gone, and the sensor with it: the state file still says "active".
+        if (!ran.ok && ran.ran === false && s.state === 'running') {
+          s = sensorState(launch, gh.getState('sensor-reason', env), Object.assign({}, found, { unit: Object.assign({}, found.unit, { active: false, exitStatus: undefined }) }));
+        }
         if (!ran.ok) gh.warning(`ARMO: the job-end step failed (${ran.detail}). The last events can be lost, and the key file may remain until the runner is discarded.`);
         else if (end && end.exited && s.state === 'running') gh.info(`ARMO: sensor sent its last events and exited (${(end.waitedMs / 1000).toFixed(1)} s).`);
         else if (end && !end.exited) gh.warning('ARMO: the sensor did not exit within 5 s of the job-end signal. The last events can be lost.');

@@ -596,6 +596,7 @@ module.exports = {
   UNIT,
   RUN_DIR,
   KEY_DIR,
+  RUN_STAGE,
   LOG_FILE,
   MIRROR_SLOW_SEC,
   HOST_ROOT,

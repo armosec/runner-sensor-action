@@ -30,6 +30,7 @@ test('the pod daemon: the same host name in the runner container, name and "cont
   const job = { hostname: '0123456789ab', runnerName: POD, inJobContainer: true };
   assert.equal(await pod.isPodDaemon(api({ Name: POD, OperatingSystem: DIND_OS }), runner), true);
   assert.equal(await pod.isPodDaemon(api({ Name: 'node-1', OperatingSystem: 'Ubuntu 24.04' }), runner), false, "a node's Docker socket in the pod");
+  assert.equal(await pod.isPodDaemon(api({ Name: POD, OperatingSystem: 'Ubuntu 24.04' }), runner), false, "a node's Docker socket in a pod with the node's network");
   assert.equal(await pod.isPodDaemon(api({ Name: POD, OperatingSystem: DIND_OS }), job), true);
   assert.equal(await pod.isPodDaemon(api({ Name: POD, OperatingSystem: 'Ubuntu 24.04' }), job), false, 'a VM named after its runner');
   assert.equal(await pod.isPodDaemon(api({ Name: 'node-1', OperatingSystem: DIND_OS }), job), false);
@@ -106,10 +107,13 @@ test('supervisor: an agent that always fails ends as failed; a clean exit is not
 function dind(env, { onStart, name = POD, state = { Running: true }, extra } = {}) {
   const work = path.join(env.RUNNER_TEMP, 'armo-sensor');
   let started = false;
+  let id = '';
   return h.fakeEngine(Object.assign({
     'GET /info': h.json(200, { Name: name, OperatingSystem: DIND_OS }),
     'POST /images/create': h.json(200, { status: 'sha256:0' }),
+    'POST /containers/create': (p, o) => { id = o.json.Cmd.at(-1); return h.json(201, { Id: 'c1' }); },
     'POST /containers/armo-sensor/start': () => {
+      if (id.startsWith('rm -rf')) return { status: 204, body: Buffer.alloc(0) };
       started = true;
       if (onStart) onStart(work);
       else {
@@ -227,5 +231,31 @@ test('post: a job step removed the sensor container: monitoring ended early, not
   await runMain(deps(env, dind(env)));
   const gone = dind(env); // never started: the container is not found
   const p = await runPost({ env: h.postEnv(env), api: gone, fetchImpl: h.fakeFetch(), hostname: () => POD });
+  assert.equal(p.sensor.state, 'exited');
+});
+
+const wiped = (api) => api.calls.some((c) => c.path.startsWith('/containers/create') && c.opts.json.Cmd.at(-1).startsWith('rm -rf /run/armo-key '));
+
+test('the key is deleted also when the sensor container is gone, or the start timed out', async () => {
+  const env = podEnv();
+  const api = dind(env);
+  await runMain(deps(env, api));
+  assert.equal(wiped(api), false);
+  const gone = dind(env);
+  await runPost({ env: h.postEnv(env), api: gone, fetchImpl: h.fakeFetch(), hostname: () => POD });
+  assert.equal(wiped(gone), true);
+
+  const env2 = podEnv({ 'INPUT_START-TIMEOUT': '5' });
+  const hangs = dind(env2, { onStart: () => {} });
+  await runMain(deps(env2, hangs));
+  assert.equal(h.readKv(env2.GITHUB_OUTPUT).status, 'not-protected');
+  assert.equal(wiped(hangs), true);
+});
+
+test('post: the Docker daemon of the pod died: monitoring ended early, not running', async () => {
+  const env = podEnv();
+  await runMain(deps(env, dind(env)));
+  const dead = { calls: [], request: async () => { throw Object.assign(new Error('x'), { code: 'ECONNREFUSED' }); } };
+  const p = await runPost({ env: h.postEnv(env), api: dead, fetchImpl: h.fakeFetch(), hostname: () => POD });
   assert.equal(p.sensor.state, 'exited');
 });

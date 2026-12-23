@@ -109,12 +109,14 @@ function superviseLines({ agent = AGENT, runDir = host.RUN_DIR, keyDir = host.KE
     // The job end: the state as the job left it, then the last flush.
     'if [ "$st" = active ] && ! kill -0 "$pid" 2>/dev/null; then wait "$pid"; code=$?; st=failed; fi',
     'unit unit.final',
+    // Z: the sensor has exited, and the kernel still removes its probes. That can take seconds.
+    'alive() { kill -0 "$pid" 2>/dev/null && ! grep -q "^State:.Z" "/proc/$pid/status" 2>/dev/null; }',
     'i=0',
     'if [ "$st" = active ]; then',
     '  kill -USR1 "$pid"',
-    '  while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 50 ]; do nap 0.1; i=$((i+1)); done',
+    '  while alive && [ "$i" -lt 50 ]; do nap 0.1; i=$((i+1)); done',
     'fi',
-    'if [ "$st" = active ] && kill -0 "$pid" 2>/dev/null; then echo timeout | put end.result; kill -9 "$pid"; else echo "exited $i" | put end.result; fi',
+    'if [ "$st" = active ] && alive; then echo timeout | put end.result; kill -9 "$pid"; else echo "exited $i" | put end.result; fi',
     `rm -rf ${keyDir}`,
     'exit 0',
   ];

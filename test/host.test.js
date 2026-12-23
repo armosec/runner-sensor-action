@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { spawnSync } = require('node:child_process');
 const host = require('../src/host');
 const { fakeEngine, hostWrites, json } = require('./helpers');
 
@@ -385,4 +386,22 @@ test('readEndResult', () => {
   assert.deepEqual(host.readEndResult(dir), { exited: true, waitedMs: 1200 });
   fs.writeFileSync(path.join(dir, 'end.result'), 'timeout\n');
   assert.deepEqual(host.readEndResult(dir), { exited: false });
+});
+
+test('startScript on a Kubernetes node: exit 5 before anything is installed; a kubelet of kind is not the host\'s', () => {
+  const run = (procs) => {
+    const proc = fs.mkdtempSync(path.join(os.tmpdir(), 'proc-'));
+    for (const [pid, [comm, ns]] of Object.entries(procs)) {
+      fs.mkdirSync(path.join(proc, pid, 'ns'), { recursive: true });
+      fs.writeFileSync(path.join(proc, pid, 'comm'), `${comm}\n`);
+      fs.symlinkSync(`pid:[${ns}]`, path.join(proc, pid, 'ns/pid'));
+    }
+    return spawnSync('/bin/sh', ['-c', `set -e\n${host.refuseNodeLines(proc).join('\n')}\nexit 0`]).status;
+  };
+  assert.equal(run({ 1: ['systemd', 1], 20: ['dockerd', 1] }), 0);
+  assert.equal(run({ 1: ['systemd', 1], 20: ['kubelet', 1] }), 5);
+  assert.equal(run({ 1: ['systemd', 1], 20: ['k3s-server', 1] }), 5);
+  assert.equal(run({ 1: ['systemd', 1], 20: ['kubelet', 2] }), 0);
+  assert.ok(host.startScript('/w', '', { refuseNode: true }).startsWith(host.refuseNodeLines()[0]));
+  assert.doesNotMatch(host.startScript('/w'), /kubelet/);
 });

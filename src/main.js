@@ -160,6 +160,8 @@ async function runMain(deps) {
     const found = await cluster.findNodeAgent(d.clusterDns);
     const c = cluster.describe(found, podDaemon);
     if (found === true || !podDaemon || !allowSelfHosted) skip = { reason: 'skipped-unsupported', detail: c.detail, outcome: c.reason, summary: c.summary };
+    // allow-self-hosted asks for the sensor: a gap is worse than a second incident.
+    else if (found === undefined) gh.notice('ARMO: the step could not check if the ARMO node-agent is installed in the cluster, so it starts the sensor in this pod. If the node-agent is installed, an attack can show two incidents. In that case, remove allow-self-hosted.');
   } else {
     const det = identity.detectRunner(env, d.facts, allowSelfHosted);
     if (!det.supported) {
@@ -337,14 +339,19 @@ async function runMain(deps) {
   mark('package');
   // The script holds the binary's own sha256, so root installs only the
   // bytes this step unpacked, even if the work folder changed since.
-  host.writeScript(workDir, 'start.sh', runner.kind === 'pod' ? pod.podScript(hostDir, got.binSha) : host.startScript(hostDir, got.binSha));
+  host.writeScript(workDir, 'start.sh', runner.kind === 'pod' ? pod.podScript(hostDir, got.binSha) : host.startScript(hostDir, got.binSha, { refuseNode: runner.kind === 'launcher' && env.RUNNER_ENVIRONMENT === 'self-hosted' }));
   const started = await runner.runScript(startPath, left());
   mark('unit');
   for (const a of started.attempts || []) gh.info(`ARMO: launcher ${host.describeAttempt(a)}.`);
   fs.rmSync(path.join(workDir, 'key'), { force: true });
   fs.rmSync(path.join(workDir, 'agent.env'), { force: true });
   if (!started.ok) {
-    // start.sh: exit 3 = a package file failed its check; 4 = the work folder moved.
+    // start.sh: exit 3 = a package file failed its check; 4 = the work folder moved;
+    // 5 = the host is a Kubernetes node.
+    if (started.code === 5) {
+      gh.saveState('delivery', '', env); // nothing to stop: the post step leaves the node alone
+      return fail('unknown', 'the Docker socket of this job belongs to a Kubernetes node, and the sensor must not run on the node. Install the ARMO node-agent in the cluster to monitor its runners');
+    }
     let reason = runner.kind === 'sudo' ? 'unknown' : 'docker-missing';
     if (started.code === 3) reason = 'binary-download-failed';
     else if (started.code === 4) reason = 'unknown';

@@ -166,6 +166,10 @@ search list in `/etc/resolv.conf`. This needs no permission in the cluster.
 | DNS says that it does not | `skipped` | `node-agent-not-found` |
 | No clear answer in a few seconds, or the pod does not use the cluster DNS | `skipped` | `node-agent-unknown` |
 
+In a dind pod with `allow-self-hosted: true`, only the first row skips. In the other two the sensor
+starts in the pod (below). When the answer is not clear, a notice says so: if the node-agent is
+installed after all, an attack can show two incidents.
+
 The notice and the job summary say which one it is. The check says that the node-agent is
 installed, not that it monitors this job: the node-agent reports each job itself, and ARMO shows
 that coverage. The `launch` message stays `skipped-unsupported`, which does not change it.
@@ -182,7 +186,9 @@ Without the node-agent and with `allow-self-hosted: true`, the step starts the s
 
 1. `GET /info` on the Docker socket must describe the pod's own daemon (`isPodDaemon`): the daemon
    says that it runs in a container, and its name is the pod's host name (in a `container:` job, the
-   runner's name). The Docker of a node, mounted into the pod, is refused.
+   runner's name). The Docker of a node, mounted into the pod, is refused. A `container:` job on such
+   a Docker looks like one on a VM, so there the start script checks the host: on a Kubernetes node
+   (a kubelet in the host's PID namespace) it installs nothing, and the job is `not-protected`.
 2. The step imports an empty image and creates one privileged container, `armo-sensor`. It enters the
    dind container with that container's own busybox. No image is downloaded. If PID 1 is not the dind
    container's own (a pod with `hostPID` or `shareProcessNamespace`), it stops and runs nothing.

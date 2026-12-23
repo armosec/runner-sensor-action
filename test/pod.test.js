@@ -233,6 +233,17 @@ for (const [name, opts, extra, reason] of [
   });
 }
 
+test('ARC dind pod, no clear answer about the node-agent: the sensor starts, and a notice says so', async (t) => {
+  const lines = [];
+  t.mock.method(process.stdout, 'write', (s) => { lines.push(String(s)); return true; });
+  const env = podEnv();
+  const res = await runMain(deps(env, dind(env), { clusterDns: { readConf: () => 'nameserver 192.0.2.53\n' } }));
+  t.mock.restoreAll();
+  assert.equal(res.ready, true);
+  assert.equal(h.readKv(env.GITHUB_OUTPUT).status, 'protected');
+  assert.match(lines.join(''), /::notice[^\n]*could not check if the ARMO node-agent/);
+});
+
 test('ARC dind pod without allow-self-hosted: skipped, and the message names the input', async () => {
   const env = podEnv({ 'INPUT_ALLOW-SELF-HOSTED': '' });
   await runMain(deps(env, dind(env)));

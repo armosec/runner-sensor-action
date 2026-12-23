@@ -69,9 +69,10 @@ const PIN = 'cd -P -- "$D" 2>/dev/null && [ "$(pwd -P)" = "$D" ]';
 // the sha256 of the agent binary as the action unpacked it (checked again
 // after root moved it out of reach of the job).
 // Exit 3: a package file is not what the action unpacked. Exit 4: the work
-// folder moved.
-function startScript(hd, binSha) {
+// folder moved. Exit 5: see refuseNodeLines (only with `refuseNode`).
+function startScript(hd, binSha, { refuseNode = false } = {}) {
   return [
+    ...(refuseNode ? refuseNodeLines() : []),
     ...installLines(hd, binSha, {
       files: ['key', 'agent.env', 'mirror.sh'],
       // An earlier start in the same job: stop it before its files go. Only
@@ -86,6 +87,19 @@ function startScript(hd, binSha) {
     ...UNIT_LINES,
     '',
   ].join('\n');
+}
+
+// Ends the script with exit 5 when the host is a Kubernetes node. A `container:`
+// job of a runner pod that uses the node's Docker looks like one on a VM, but the
+// sensor would run on the node and report every pod. A kubelet in a PID namespace
+// of its own is a test cluster in Docker (kind), not this host's.
+function refuseNodeLines(proc = '/proc') {
+  return [
+    `for p in ${proc}/[0-9]*; do`,
+    '  case "$(cat "$p/comm" 2>/dev/null)" in kubelet|kubelite|k3s-server|k3s-agent) ;; *) continue ;; esac',
+    `  if [ "$(readlink "$p/ns/pid")" = "$(readlink ${proc}/1/ns/pid)" ]; then echo "this host is a Kubernetes node" >&2; exit 5; fi`,
+    'done',
+  ];
 }
 
 // The part of the start that a host and a runner pod (src/pod.js) share: check
@@ -611,6 +625,7 @@ module.exports = {
   shq,
   envFile,
   startScript,
+  refuseNodeLines,
   mirrorScript,
   endScript,
   writeWorkFiles,

@@ -23,7 +23,9 @@ const identity = require('./identity');
 const report = require('./report');
 const docker = require('./docker');
 const host = require('./host');
+const cluster = require('./cluster');
 const ctx = require('./context');
+const pod = require('./pod');
 
 const FLUSH_WAIT_SEC = 5; // wait up to 5 s for the last flush
 const POST_LIMIT_MS = 20000; // stop 5 s, send 10 s, margin 5 s
@@ -118,16 +120,19 @@ async function runPost(deps) {
     // It runs whenever the main step chose a way to the host, also after a
     // start that failed half way: the unit or the key may exist anyway.
     const delivery = gh.getState('delivery', env);
-    if (delivery === 'sudo' || delivery === 'launcher') {
+    if (['sudo', 'launcher', 'pod'].includes(delivery)) {
       let runner;
       let hostDir = workDir;
       let why = 'the Docker socket is gone';
-      if (delivery === 'launcher') {
+      if (delivery !== 'sudo') {
         // Ask Docker again: in a container: job the runner rewrites host
         // paths in the saved state into container paths.
         const socket = d.dockerSocket();
         const api = d.api || (socket ? docker.connect(socket) : undefined);
-        if (api) {
+        // The runner container of a pod shares its work folder with the daemon, at the same path.
+        if (api && delivery === 'pod' && cluster.isKubernetesRunner(env, 'linux')) {
+          runner = pod.podRunner(api, { hostDir, workDir, arch: identity.normaliseArch(env.RUNNER_ARCH, process.arch), now: d.now });
+        } else if (api) {
           let self;
           try {
             self = await host.inspectSelf(api, d.hostname(), workDir, Math.min(5000, left()));
@@ -136,13 +141,10 @@ async function runPost(deps) {
           }
           if (self.ok) {
             hostDir = self.hostDir;
-            runner = host.launcherRunner(api, {
-              image: self.image,
-              hostDir,
-              workDir,
-              arch: identity.normaliseArch(env.RUNNER_ARCH, process.arch),
-              now: d.now,
-            });
+            const arch = identity.normaliseArch(env.RUNNER_ARCH, process.arch);
+            runner = delivery === 'pod'
+              ? pod.podRunner(api, { hostDir, workDir, arch, now: d.now })
+              : host.launcherRunner(api, { image: self.image, hostDir, workDir, arch, now: d.now });
           } else {
             why = self.detail;
           }
@@ -151,8 +153,10 @@ async function runPost(deps) {
         runner = host.sudoRunner(d.exec);
       }
       if (runner) {
-        const endPath = host.writeScript(workDir, 'end.sh', host.endScript(hostDir, FLUSH_WAIT_SEC));
-        const ran = await runner.runScript(endPath, Math.min((FLUSH_WAIT_SEC + 5) * 1000, left()));
+        const endMs = Math.min((FLUSH_WAIT_SEC + 5) * 1000, left());
+        const ran = runner.finish
+          ? await runner.finish(endMs)
+          : await runner.runScript(host.writeScript(workDir, 'end.sh', host.endScript(hostDir, FLUSH_WAIT_SEC)), endMs);
         const end = host.readEndResult(workDir, d.fsx);
         // The mirror's unit state can be up to 2 s old. The end script read
         // the unit again right before the stop: a sensor that crashed in the

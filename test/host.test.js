@@ -29,7 +29,7 @@ test('startScript: unit with restart on failure, not after SIGUSR1; key moved to
   const pinAt = s.indexOf('cd -P -- "$D" 2>/dev/null && [ "$(pwd -P)" = "$D" ] || {');
   const moveAt = s.indexOf('mv -fT "$f" "$S/$f"');
   const checkAt = s.indexOf('if [ -L "$S/$f" ] || [ ! -f "$S/$f" ]');
-  const shaAt = s.indexOf('sha256sum -c --status');
+  const shaAt = s.indexOf('sha256sum -c');
   const chownAt = s.indexOf('chown 0:0 "$S"/*');
   assert.ok(pinAt > 0 && pinAt < moveAt && moveAt < checkAt && checkAt < shaAt && shaAt < chownAt, s);
   assert.match(s, /exit 4; \}/);

@@ -530,7 +530,7 @@ function readUnitState(dir, fsx, name = 'unit.state') {
       state: out.ActiveState,
       restarts,
       lastRestartAt,
-      exitStatus: out.ExecMainStatus === undefined ? undefined : Number(out.ExecMainStatus),
+      exitStatus: out.ExecMainStatus ? Number(out.ExecMainStatus) : undefined,
     };
   } catch (err) {
     return undefined;

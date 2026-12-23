@@ -53,6 +53,26 @@ test('the pod script is valid shell and uses no systemd', () => {
   assert.doesNotMatch(script, /systemctl|systemd-run/);
 });
 
+test('post: the supervisor ended with an error: the key is deleted, and the step warns', async () => {
+  const env = podEnv();
+  const api = dind(env, { extra: { 'POST /containers/armo-sensor/wait': h.json(200, { StatusCode: 2 }) } });
+  await runMain(deps(env, api));
+  await runPost({ env: h.postEnv(env), api, fetchImpl: h.fakeFetch(), hostname: () => POD });
+  assert.equal(wiped(api), true);
+});
+
+test('job end with a Docker daemon that does not answer: the cleanup takes a few seconds at most', async () => {
+  let t = 0;
+  const api = { request: async (m, p, o) => { t += o.timeoutMs; throw new Error('timeout'); } };
+  const res = await pod.podRunner(api, { hostDir: '/w', workDir: fs.mkdtempSync(path.join(os.tmpdir(), 'pod-')), arch: 'x64', now: () => t }).finish(8000);
+  assert.equal(res.ok, false);
+  assert.ok(t <= 13000, `${t} ms`);
+});
+
+test('the pod script is read whole before it runs, so a job step cannot change it', linux, async () => {
+  assert.match(pod.podScript('/w', 'a'.repeat(64)), /^\{\n[^]*\nexit 0\n\}\n$/);
+});
+
 // Runs the supervisor with a fake agent (a shell script).
 function supervise(agentBody) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pod-')));
@@ -90,6 +110,17 @@ test('supervisor: a killed agent is started again, with its restart counted and 
   assert.equal(u.exitStatus, 137);
   assert.ok(Math.abs(Date.parse(u.lastRestartAt) - Date.now()) < 10000, u.lastRestartAt);
   await s.stop();
+});
+
+test('supervisor: an agent that died right before the job end is not reported as running', linux, async () => {
+  const s = supervise('echo $$ > $R/pid\necho \'{"state": "ready"}\' > $R/status.json\nwhile :; do sleep 0.1; done');
+  await until('ready', () => (host.readStatus(s.work) || {}).state === 'ready');
+  await new Promise((r) => setTimeout(r, 300));
+  process.kill(Number(fs.readFileSync(s.p('run/pid'), 'utf8')), 'SIGKILL');
+  await s.stop();
+  const u = host.readUnitState(s.work, undefined, 'unit.final');
+  assert.equal(u.active, false);
+  assert.equal(u.exitStatus, 137);
 });
 
 test('supervisor: an agent that always fails ends as failed; a clean exit is not restarted', linux, async () => {

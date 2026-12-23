@@ -20,6 +20,7 @@ const AGENT = '/usr/sbin/host-agent';
 // As systemd's default start limit: this many starts in this time end it.
 const START_LIMIT = 5;
 const START_LIMIT_SEC = 10;
+const CLEANUP_MS = 3000;
 
 // True when the daemon behind the socket is the runner pod's own daemon, and not
 // the Docker of a node (a socket mounted from the node): the sensor must never
@@ -63,12 +64,16 @@ function shellEnv(env) {
 // Installs the sensor in the dind container, then supervises it until the job
 // end (TERM). It restarts the sensor after a failure, not after a clean exit.
 // Exit 3 and 4 as in host.startScript.
+// In { }: sh reads all of it before it runs, so a job step that changes the file
+// later cannot change this root script.
 function podScript(hd, binSha) {
   return [
+    '{',
     ...host.installLines(hd, binSha, { files: ['key', 'agent.env'] }),
     'trap - EXIT TERM INT HUP',
     'set +e',
     ...superviseLines(),
+    '}',
     '',
   ].join('\n');
 }
@@ -83,6 +88,8 @@ function superviseLines({ agent = AGENT, runDir = host.RUN_DIR, keyDir = host.KE
     // The lines that host.readUnitState reads.
     'unit() { printf \'ActiveState=%s\\nNRestarts=%s\\nExecMainStatus=%s\\nExecMainStartTimestampMonotonic=%s\\nUptimeUs=%s\\nNowMs=%s000\\n\' "$st" "$restarts" "$code" "$started" "$(up)" "$(date +%s)" | put "$1"; }',
     // In the background with wait: TERM ends the wait at once.
+    // Z: the sensor has exited, and the kernel still removes its probes. That can take seconds.
+    'alive() { grep -q "^State:.[^Z]" "/proc/$pid/status" 2>/dev/null; }',
     'nap() { sleep "$1" & wait $!; }',
     'restarts=0; code=0; starts=1; stop=; last=; n=0',
     "trap 'stop=1' TERM",
@@ -107,10 +114,12 @@ function superviseLines({ agent = AGENT, runDir = host.RUN_DIR, keyDir = host.KE
     `  if [ "$n" -lt 300 ]; then n=$((n+1)); nap 0.1; else nap ${host.MIRROR_SLOW_SEC}; fi`,
     'done',
     // The job end: the state as the job left it, then the last flush.
-    'if [ "$st" = active ] && ! kill -0 "$pid" 2>/dev/null; then wait "$pid"; code=$?; st=failed; fi',
+    'if [ "$st" = active ] && ! alive; then',
+    '  st=failed; code=; i=0',
+    '  while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 20 ]; do nap 0.1; i=$((i+1)); done',
+    '  kill -0 "$pid" 2>/dev/null || { wait "$pid"; code=$?; }',
+    'fi',
     'unit unit.final',
-    // Z: the sensor has exited, and the kernel still removes its probes. That can take seconds.
-    'alive() { kill -0 "$pid" 2>/dev/null && ! grep -q "^State:.Z" "/proc/$pid/status" 2>/dev/null; }',
     'i=0',
     'if [ "$st" = active ]; then',
     '  kill -USR1 "$pid"',
@@ -158,7 +167,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // hostDir: the work folder as the dind container sees it.
 function podRunner(api, { hostDir, workDir, arch, now = Date.now, pollMs = 100 }) {
-  const remove = () => api.request('DELETE', `/containers/${CONTAINER}?force=1`, { timeoutMs: 5000 }).catch(() => {});
+  const remove = (timeoutMs = 5000) => api.request('DELETE', `/containers/${CONTAINER}?force=1`, { timeoutMs }).catch(() => {});
 
   async function inspect(timeoutMs) {
     const res = await api.request('GET', `/containers/${CONTAINER}/json`, { timeoutMs });
@@ -172,6 +181,11 @@ function podRunner(api, { hostDir, workDir, arch, now = Date.now, pollMs = 100 }
     if (res.status !== want) throw new Error(`${what}: ${host.apiError(res)}`);
   }
 
+  async function importImage(left) {
+    const [repo, tag] = IMAGE.split(':');
+    await mustBe(200, 'image', 'POST', `/images/create?fromSrc=-&repo=${repo}&tag=${tag}`, { buffer: docker.tarOneFile('armo', 'armo\n'), timeoutMs: left() });
+  }
+
   async function start(shArgs, left) {
     await mustBe(201, 'create', 'POST', `/containers/create?name=${CONTAINER}`, { json: containerBody(shArgs, arch), timeoutMs: left() });
     await mustBe(204, 'start', 'POST', `/containers/${CONTAINER}/start`, { timeoutMs: left() });
@@ -181,15 +195,16 @@ function podRunner(api, { hostDir, workDir, arch, now = Date.now, pollMs = 100 }
   // stopped by force. Returns false when the key may still be there.
   async function deleteKey(left) {
     for (const f of ['key', 'agent.env']) fs.rmSync(path.join(workDir, f), { force: true });
-    await remove();
+    await remove(left());
     try {
+      await importImage(left); // a job step can have pruned it
       await start(['-c', `rm -rf ${host.KEY_DIR} ${host.RUN_STAGE}.*`], left);
       const res = await api.request('POST', `/containers/${CONTAINER}/wait`, { timeoutMs: left() });
       return res.status === 200 && JSON.parse(res.body.toString('utf8')).StatusCode === 0;
     } catch (err) {
       return false;
     } finally {
-      await remove();
+      await remove(left());
     }
   }
 
@@ -205,8 +220,7 @@ function podRunner(api, { hostDir, workDir, arch, now = Date.now, pollMs = 100 }
       try {
         fs.rmSync(timesFile, { force: true });
         await remove(); // an earlier start in the same job
-        const [repo, tag] = IMAGE.split(':');
-        await mustBe(200, 'image', 'POST', `/images/create?fromSrc=-&repo=${repo}&tag=${tag}`, { buffer: docker.tarOneFile('armo', 'armo\n'), timeoutMs: left() });
+        await importImage(left);
         await start([hostDir + scriptPath.slice(workDir.length)], left);
         while (!fs.existsSync(timesFile)) {
           const c = await inspect(left());
@@ -226,10 +240,11 @@ function podRunner(api, { hostDir, workDir, arch, now = Date.now, pollMs = 100 }
       }
     },
     // The job end: podScript sends the last events and deletes the key.
-    // `ran`: the sensor still ran when the job ended.
+    // `ran`: the sensor still ran when the job ended. The cleanup after a failure
+    // has its own short time: the job end report must still go out.
     async finish(timeoutMs) {
-      const end = now() + timeoutMs;
-      const left = () => Math.max(500, end - now());
+      let end = now() + timeoutMs;
+      const left = () => Math.max(200, end - now());
       let ran = false;
       try {
         const c = await inspect(left());
@@ -241,13 +256,16 @@ function podRunner(api, { hostDir, workDir, arch, now = Date.now, pollMs = 100 }
         }
         await mustBe(204, 'stop', 'POST', `/containers/${CONTAINER}/kill?signal=SIGTERM`, { timeoutMs: left() });
         ran = true;
-        await mustBe(200, 'wait', 'POST', `/containers/${CONTAINER}/wait`, { timeoutMs: left() });
+        const res = await api.request('POST', `/containers/${CONTAINER}/wait`, { timeoutMs: left() });
+        const code = res.status === 200 ? JSON.parse(res.body.toString('utf8')).StatusCode : undefined;
+        if (code !== 0) throw new Error(`the sensor's supervisor ended with exit ${code}`);
         return { ok: true, ran };
       } catch (err) {
-        await deleteKey(() => 2000);
+        end = now() + CLEANUP_MS;
+        await deleteKey(left);
         return { ok: false, ran, detail: (err && (err.code || err.message)) || 'the Docker daemon failed' };
       } finally {
-        await remove();
+        await remove(Math.max(1000, left()));
       }
     },
   };

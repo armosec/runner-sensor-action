@@ -65,7 +65,7 @@ node, so if it is installed in the cluster the step starts no second sensor (`st
 
 - `containerMode: dind`: with `allow-self-hosted: true` the step starts the sensor inside the pod,
   through the pod's own Docker daemon. Nothing changes in the cluster. The sensor reports only its
-  own pod.
+  own pod. The pod needs the default `docker:dind` image, with no `hostPID` or `shareProcessNamespace`.
 - `containerMode: kubernetes`: the step cannot start a sensor, because the job runs in a pod with no
   privileges. Install the node-agent. `reason` is `node-agent-not-found` or `node-agent-unknown`.
 

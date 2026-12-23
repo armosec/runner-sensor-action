@@ -13,6 +13,7 @@ related_code:
   - src/docker.js
   - src/identity.js
   - src/cluster.js
+  - src/pod.js
 ---
 
 # armo-protection (the runner sensor action)
@@ -191,8 +192,8 @@ Without the node-agent and with `allow-self-hosted: true`, the step starts the s
 4. `ARMO_POD_MNTNS` gives the sensor the mount namespace of the runner container. The sensor drops the
    events of other pods. A sensor binary without that variable is not started (`hasPodMode`).
 
-Limits: a job step can stop the sensor with the pod's Docker; the post step reports that as
-monitoring that ended early, and deletes the key. The dind image must have busybox and musl (`docker:dind`, the default).
+Limits: a job step can use the pod's Docker to read the key or stop the sensor. The post step reports a
+stop as monitoring that ended early, and deletes the key. The dind image must have busybox and musl (`docker:dind`, the default).
 A pod whose work folder is not at the same path in both containers is not monitored.
 
 ## Known limits
@@ -201,7 +202,7 @@ A pod whose work folder is not at the same path in both containers is not monito
   distroless job container. The step cannot run there; `continue-on-error` keeps the job green.
 - In a `container:` job the runner rewrites host paths in the saved step state into container
   paths, so the post step asks the Docker API for the host path again (`inspectSelf`).
-- Job code with sudo, or with the Docker socket in a `container:` job, is root on the host. It
+- Job code with sudo, or with a Docker socket (a `container:` job or a dind pod), is root on the host or in the pod. It
   can read the key and stop the sensor. Use the limited agent key.
 
 ## Tests

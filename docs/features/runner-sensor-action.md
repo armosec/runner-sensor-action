@@ -12,6 +12,8 @@ related_code:
   - src/report.js
   - src/docker.js
   - src/identity.js
+  - src/cluster.js
+  - src/pod.js
 ---
 
 # armo-protection (the runner sensor action)
@@ -141,6 +143,7 @@ an ARMO host, both over https, with no redirect. One try and one retry inside 10
 | `account-id` and `access-key` both empty (a fork pull request, Dependabot) | Notice, nothing sent, `reason` `no-credential` |
 | One of them empty | Warning that names the empty input |
 | `api-url` not allowed | Warning that names the value. Nothing sent |
+| A self-hosted runner in a Kubernetes pod (ARC) | `skipped-unsupported`, with `reason` from the node-agent check below, unless the sensor starts in the pod |
 | Not Linux, or `RUNNER_ENVIRONMENT` is not `github-hosted` (`self-hosted` is accepted when `allow-self-hosted: true`) | `skipped-unsupported`, a notice |
 | In a container without the Docker socket (the `ubuntu-slim` shape) | `skipped-unsupported`, a notice that says to move the job |
 | `enabled: false` | `skipped-disabled` |
@@ -149,13 +152,64 @@ an ARMO host, both over https, with no redirect. One try and one retry inside 10
 | Self-hosted runner on a machine with the ARMO host agent installed (`host-agent.service`) | `never-started`, `unknown`. Nothing is installed: the sensor uses the same paths as the host agent |
 | `container:` job: the Docker socket does not answer, or the launcher fails | `never-started`, `docker-missing`, with the launcher error |
 
+## Runner pods on Kubernetes (ARC)
+
+The ARMO node-agent monitors runner pods from the node, in Kubernetes mode and in dind mode. A
+second sensor would raise a second incident for each attack, so the step starts none. It only
+checks if the node-agent is installed (`src/cluster.js`): a self-hosted Linux runner with
+`KUBERNETES_SERVICE_HOST` asks the cluster DNS for `node-agent.kubescape.svc.<cluster domain>`, the
+Service that the ARMO Helm chart creates with the node-agent. The cluster domain comes from the
+search list in `/etc/resolv.conf`. This needs no permission in the cluster.
+
+| Lookup | `status` | `reason` |
+|---|---|---|
+| The name exists | `skipped` | `node-agent` |
+| DNS says that it does not | `skipped` | `node-agent-not-found` |
+| No clear answer in a few seconds, or the pod does not use the cluster DNS | `skipped` | `node-agent-unknown` |
+
+In a dind pod with `allow-self-hosted: true`, only the first row skips. In the other two the sensor
+starts in the pod (below). When the answer is not clear, a notice says so: if the node-agent is
+installed after all, an attack can show two incidents.
+
+The notice and the job summary say which one it is. The check says that the node-agent is
+installed, not that it monitors this job: the node-agent reports each job itself, and ARMO shows
+that coverage. The `launch` message stays `skipped-unsupported`, which does not change it.
+
+Limits: a node-agent in a namespace other than `kubescape` is `node-agent-not-found`; one that is
+installed but down, or that excludes the runner's namespace or node, is still `node-agent`.
+A `container:` job in dind mode does not get the cluster's variables, so the step knows the pod from
+its Docker daemon (below). Without a Docker socket it gets the notice for other self-hosted runners.
+
+### The sensor in a dind pod
+
+Without the node-agent and with `allow-self-hosted: true`, the step starts the sensor inside a
+`containerMode: dind` pod (`src/pod.js`). The cluster needs no change.
+
+1. `GET /info` on the Docker socket must describe the pod's own daemon (`isPodDaemon`): the daemon
+   says that it runs in a container, and its name is the pod's host name (in a `container:` job, the
+   runner's name). The Docker of a node, mounted into the pod, is refused. A `container:` job on such
+   a Docker looks like one on a VM, so there the start script checks the host: on a Kubernetes node
+   (a kubelet in the host's PID namespace) it installs nothing, and the job is `not-protected`.
+2. The step imports an empty image and creates one privileged container, `armo-sensor`. It enters the
+   dind container with that container's own busybox. No image is downloaded. If PID 1 is not the dind
+   container's own (a pod with `hostPID` or `shareProcessNamespace`), it stops and runs nothing.
+3. `podScript` makes the same checks as the host start script (`installLines`), then supervises the
+   sensor, because the pod has no systemd: it restarts it after a failure, copies the state files, and
+   at the job end sends SIGUSR1, waits up to 5 s and deletes the key.
+4. `ARMO_POD_MNTNS` gives the sensor the mount namespace of the runner container. The sensor drops the
+   events of other pods. A sensor binary without that variable is not started (`hasPodMode`).
+
+Limits: a job step can use the pod's Docker to read the key or stop the sensor. The post step reports a
+stop as monitoring that ended early, and deletes the key. The dind image must have busybox and musl (`docker:dind`, the default).
+A pod whose work folder is not at the same path in both containers is not monitored.
+
 ## Known limits
 
 - GitHub runs no JavaScript action in an Alpine job container on an arm64 runner, or in a
   distroless job container. The step cannot run there; `continue-on-error` keeps the job green.
 - In a `container:` job the runner rewrites host paths in the saved step state into container
   paths, so the post step asks the Docker API for the host path again (`inspectSelf`).
-- Job code with sudo, or with the Docker socket in a `container:` job, is root on the host. It
+- Job code with sudo, or with a Docker socket (a `container:` job or a dind pod), is root on the host or in the pod. It
   can read the key and stop the sensor. Use the limited agent key.
 
 ## Tests
@@ -164,5 +218,5 @@ an ARMO host, both over https, with no redirect. One try and one retry inside 10
 links refused), the host scripts and the launcher body, the mirror reading, and the main and
 post steps for: plain job, `container:` job, no socket, launcher failure, no sudo, host start
 failure, no package, bad checksum, input checks, bad credential, no network, unsupported runner,
-disabled, start-up deadline, a restart, a sensor that stops, an agent that does not exit after
+a Kubernetes runner pod with and without the node-agent, the sensor in a dind pod (`test/pod.test.js`), disabled, start-up deadline, a restart, a sensor that stops, an agent that does not exit after
 the job-end signal.

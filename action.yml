@@ -17,7 +17,7 @@ inputs:
     required: false
     default: 'true'
   allow-self-hosted:
-    description: Experimental. Set to true to also start the sensor on a self-hosted Linux runner. The runner needs passwordless sudo and systemd, or the Docker socket in a container job. Off by default.
+    description: Experimental. Set to true to also start the sensor on a self-hosted Linux runner. The runner needs passwordless sudo and systemd, or the Docker socket in a container job. On Kubernetes (Actions Runner Controller) it needs containerMode dind. Off by default.
     required: false
     default: 'false'
   start-timeout:
@@ -44,7 +44,7 @@ outputs:
   status:
     description: protected, partially-protected (the sensor runs, but some signals do not work), not-protected or skipped.
   reason:
-    description: The reason code when not protected or partially protected (signals-missing).
+    description: The reason code when not protected or partially protected (signals-missing). With skipped on a Kubernetes runner pod, node-agent, node-agent-not-found or node-agent-unknown.
   missing-signals:
     description: With partially-protected, the signals that do not work, separated by ", " (for example "open, dns").
   unit-id:

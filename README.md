@@ -58,6 +58,17 @@ single-CPU container runner), with a notice.
 Self-hosted Linux runners are experimental: set `allow-self-hosted: true`. The runner needs the
 same things as a hosted one: passwordless `sudo` and systemd for a plain job, or the Docker socket
 for a `container:` job.
+
+Runner pods on Kubernetes (Actions Runner Controller): the ARMO node-agent monitors them from the
+node, so if it is installed in the cluster the step starts no second sensor (`status` `skipped`,
+`reason` `node-agent`). Without the node-agent:
+
+- `containerMode: dind`: with `allow-self-hosted: true` the step starts the sensor inside the pod,
+  through the pod's own Docker daemon. Nothing changes in the cluster. The sensor reports only its
+  own pod. The pod needs the default `docker:dind` image, with no `hostPID` or `shareProcessNamespace`.
+- `containerMode: kubernetes`: the step cannot start a sensor, because the job runs in a pod with no
+  privileges. Install the node-agent. `reason` is `node-agent-not-found` or `node-agent-unknown`.
+
 On a machine that stays after the job, run one job at a time: a second job on the same machine stops
 the sensor of the first one. On a machine that already has the ARMO host agent, the sensor does not start.
 When the action cannot start the sensor, the job shows "not monitored" with the reason.

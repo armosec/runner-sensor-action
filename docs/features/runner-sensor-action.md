@@ -86,7 +86,7 @@ path from the Docker API (`inspectSelf`: the job container's mounts).
 in one stream, in Node: zstd (`.tar.zst`) or gzip. The job image needs no zstd or tar. Only
 regular files and folders unpack; a link, a device or a path outside the folder fails the start.
 The release pins the package per CPU type in `sensor-artifact.json` (`binary.<x64|arm64>`:
-`url`, `sha256`, `format`). It pins runner package v0.0.664 from the public package host
+`url`, `sha256`, `format`). It pins runner package v0.0.685 from the public package host
 (`package-distribution.armosec.io/host-agent/runner/<tag>/`), so a runner needs no token to
 download it. The test-only input `sensor-package` still lets a test pass another package. The
 manual workflow `update-sensor-pin` moves the pin to a

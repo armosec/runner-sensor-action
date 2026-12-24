@@ -39,7 +39,7 @@ sure that even a problem outside the action's code cannot fail or hold the job.
 |---|---|---|
 | `access-key` | - | ARMO agent access key. Store it as a secret |
 | `account-id` | - | ARMO account ID |
-| `api-url` | `api.armosec.io` | ARMO API host of your region. Only ARMO API hosts are allowed |
+| `api-url` | `api.armosec.io` | ARMO API host of your region, for example `api.us.armosec.io` for the US. Only ARMO API hosts are allowed |
 | `enabled` | `true` | `false` turns the sensor off and still reports that the step ran |
 | `start-timeout` | `45` | Seconds for the whole step, including the wait until the sensor is ready |
 | `check-run-id` | the job's ID | Leave the default |

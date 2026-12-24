@@ -60,8 +60,8 @@ function reportEntry({ unitId, reportedAt, action, sensor, ci }) {
 class ReportError extends Error {}
 
 // The key goes only to an ARMO host over https. API hosts are
-// api.armosec.io and its regional or environment variants (api-us, api-dev, ...).
-const API_HOST = /^api(-[a-z0-9]+)*\.armosec\.io$/;
+// api.armosec.io, a region as one more label (api.us) and the test environments (api-dev, ...).
+const API_HOST = /^api(-[a-z0-9]+)*(\.[a-z0-9]+(-[a-z0-9]+)*)?\.armosec\.io$/;
 const ARMO_DOMAIN = /(^|\.)armosec\.io$/;
 
 function hostOf(url) {

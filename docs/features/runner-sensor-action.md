@@ -129,8 +129,8 @@ done), and what the host agent reads today: `NODE_NAME`, `CUSTOMERGUID`, `API_UR
 ## Messages
 
 Both messages go to `POST /cloud/v1/monitoredUnits` on the report receiver, found by service
-discovery of `api-url`. `api-url` must be an ARMO API host (`apiHostAllowed`) and the receiver
-an ARMO host, both over https, with no redirect. One try and one retry inside 10 seconds. HTTP
+discovery of `api-url`. `api-url` must be an ARMO API host (`apiHostAllowed`:
+`api.armosec.io`, or a region such as `api.us.armosec.io`) and the receiver an ARMO host, both over https, with no redirect. One try and one retry inside 10 seconds. HTTP
 401, 402 and 403 stop the action: the sensor does not start and nothing more is sent.
 
 ## Start or skip

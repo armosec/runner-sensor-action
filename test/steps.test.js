@@ -97,6 +97,24 @@ test('the agent environment file: ARMO_* values, the key file path, no key unles
   assert.match(envText, /X_API_KEY="test-key-0001"/);
 });
 
+test('the US region: the step starts the sensor, reports to the US receiver and gives the agent the US host', async () => {
+  const env = pkgEnv({ 'INPUT_API-URL': 'api.us.armosec.io' });
+  const urls = [];
+  const fetchImpl = async (url) => {
+    urls.push(url);
+    if (url.endsWith('/api/v1/servicediscovery')) return { ok: true, status: 200, json: async () => ({ response: { 'event-receiver-http': 'https://cloud-report.us.armosec.io' } }) };
+    return { ok: true, status: 200 };
+  };
+  let envText;
+  const exec = fakeExec({ onScript: (p) => { envText = fs.readFileSync(path.join(path.dirname(p), 'agent.env'), 'utf8'); hostWrites(workDir(env)); } });
+  const r = await runMain(deps(env, fetchImpl, { exec }));
+  assert.equal(r.ready, true);
+  assert.equal(readKv(env.GITHUB_OUTPUT).status, 'protected');
+  assert.equal(urls[0], 'https://api.us.armosec.io/api/v1/servicediscovery');
+  assert.match(urls[1], /^https:\/\/cloud-report\.us\.armosec\.io\/cloud\/v1\/monitoredUnits\?/);
+  assert.match(envText, /API_URL="api\.us\.armosec\.io"/);
+});
+
 test('rules not loaded at ready (rulesLoaded false): warning and a summary note', async () => {
   const env = pkgEnv();
   const exec = fakeExec({ onScript: (p) => { if (p.endsWith('start.sh')) hostWrites(workDir(env), { ready: 'none', status: { state: 'ready', rulesLoaded: false } }); } });

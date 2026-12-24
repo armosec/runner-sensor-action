@@ -405,3 +405,18 @@ test('startScript on a Kubernetes node: exit 5 before anything is installed; a k
   assert.ok(host.startScript('/w', '', { refuseNode: true }).startsWith(host.refuseNodeLines()[0]));
   assert.doesNotMatch(host.startScript('/w'), /kubelet/);
 });
+
+test('startScript on a machine with the ARMO host agent: exit 6 before anything is installed', () => {
+  const root = tmp();
+  const run = () => spawnSync('/bin/sh', ['-c', `set -e\n${host.refuseHostAgentLines(root).join('\n')}\nexit 0`]).status;
+  assert.equal(run(), 0);
+  for (const d of ['etc', 'lib', 'usr/lib']) {
+    const dir = path.join(root, d, 'systemd/system');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'host-agent.service'), '');
+    assert.equal(run(), 6, d);
+    fs.rmSync(path.join(dir, 'host-agent.service'));
+  }
+  assert.ok(host.startScript('/w', '', { refuseHostAgent: true }).startsWith(host.refuseHostAgentLines()[0]));
+  assert.doesNotMatch(host.startScript('/w'), /host-agent\.service/);
+});

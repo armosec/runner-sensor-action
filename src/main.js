@@ -339,7 +339,10 @@ async function runMain(deps) {
   mark('package');
   // The script holds the binary's own sha256, so root installs only the
   // bytes this step unpacked, even if the work folder changed since.
-  host.writeScript(workDir, 'start.sh', runner.kind === 'pod' ? pod.podScript(hostDir, got.binSha) : host.startScript(hostDir, got.binSha, { refuseNode: runner.kind === 'launcher' && env.RUNNER_ENVIRONMENT === 'self-hosted' }));
+  host.writeScript(workDir, 'start.sh', runner.kind === 'pod' ? pod.podScript(hostDir, got.binSha) : host.startScript(hostDir, got.binSha, {
+    refuseNode: runner.kind === 'launcher' && env.RUNNER_ENVIRONMENT === 'self-hosted',
+    refuseHostAgent: env.RUNNER_ENVIRONMENT === 'self-hosted',
+  }));
   const started = await runner.runScript(startPath, left());
   mark('unit');
   for (const a of started.attempts || []) gh.info(`ARMO: launcher ${host.describeAttempt(a)}.`);
@@ -347,10 +350,14 @@ async function runMain(deps) {
   fs.rmSync(path.join(workDir, 'agent.env'), { force: true });
   if (!started.ok) {
     // start.sh: exit 3 = a package file failed its check; 4 = the work folder moved;
-    // 5 = the host is a Kubernetes node.
+    // 5 = the host is a Kubernetes node; 6 = the ARMO host agent is installed there.
     if (started.code === 5) {
       gh.saveState('delivery', '', env); // nothing to stop: the post step leaves the node alone
       return fail('unknown', 'the Docker socket of this job belongs to a Kubernetes node, and the sensor must not run on the node. Install the ARMO node-agent in the cluster to monitor its runners');
+    }
+    if (started.code === 6) {
+      gh.saveState('delivery', '', env); // nothing was started: the post step leaves the machine alone
+      return fail('unknown', 'the ARMO host agent is already installed on this machine, and the sensor would replace its files. Remove the step from the jobs of this runner, or uninstall the host agent');
     }
     let reason = runner.kind === 'sudo' ? 'unknown' : 'docker-missing';
     if (started.code === 3) reason = 'binary-download-failed';

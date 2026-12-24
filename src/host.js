@@ -69,10 +69,12 @@ const PIN = 'cd -P -- "$D" 2>/dev/null && [ "$(pwd -P)" = "$D" ]';
 // the sha256 of the agent binary as the action unpacked it (checked again
 // after root moved it out of reach of the job).
 // Exit 3: a package file is not what the action unpacked. Exit 4: the work
-// folder moved. Exit 5: see refuseNodeLines (only with `refuseNode`).
-function startScript(hd, binSha, { refuseNode = false } = {}) {
+// folder moved. Exit 5: see refuseNodeLines (only with `refuseNode`). Exit 6:
+// see refuseHostAgentLines (only with `refuseHostAgent`).
+function startScript(hd, binSha, { refuseNode = false, refuseHostAgent = false } = {}) {
   return [
     ...(refuseNode ? refuseNodeLines() : []),
+    ...(refuseHostAgent ? refuseHostAgentLines() : []),
     ...installLines(hd, binSha, {
       files: ['key', 'agent.env', 'mirror.sh'],
       // An earlier start in the same job: stop it before its files go. Only
@@ -98,6 +100,17 @@ function refuseNodeLines(proc = '/proc') {
     `for p in ${proc}/[0-9]*; do`,
     '  case "$(cat "$p/comm" 2>/dev/null)" in kubelet|kubelite|k3s-server|k3s-agent) ;; *) continue ;; esac',
     `  if [ "$(readlink "$p/ns/pid")" = "$(readlink ${proc}/1/ns/pid)" ]; then echo "this host is a Kubernetes node" >&2; exit 5; fi`,
+    'done',
+  ];
+}
+
+// Ends the script with exit 6 when the ARMO host agent is installed on the machine
+// (its deb or rpm package). The sensor uses the same paths, so a start would replace
+// the binary and the config of that agent, and they stay after the job.
+function refuseHostAgentLines(root = '') {
+  return [
+    `for d in ${['/etc', '/lib', '/usr/lib'].map((d) => `${root}${d}/systemd/system`).join(' ')}; do`,
+    '  if [ -e "$d/host-agent.service" ]; then echo "the ARMO host agent is installed on this machine" >&2; exit 6; fi',
     'done',
   ];
 }
@@ -625,7 +638,7 @@ module.exports = {
   shq,
   envFile,
   startScript,
-  refuseNodeLines,
+  refuseNodeLines, refuseHostAgentLines,
   mirrorScript,
   endScript,
   writeWorkFiles,

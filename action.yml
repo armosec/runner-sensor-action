@@ -16,6 +16,10 @@ inputs:
     description: Set to false to turn the sensor off for this job. The action still reports that the step ran.
     required: false
     default: 'true'
+  allow-self-hosted:
+    description: Experimental. Set to true to also start the sensor on a self-hosted Linux runner. The runner needs passwordless sudo and systemd, or the Docker socket in a container job. Off by default.
+    required: false
+    default: 'false'
   start-timeout:
     description: Seconds for the whole step, including the wait until the sensor is ready. After it, the job continues.
     required: false

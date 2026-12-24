@@ -59,11 +59,13 @@ function makeUnitId(ci, randomHex) {
 // Decides whether the sensor supports this runner.
 // Returns { supported: true } or { supported: false, detail }.
 // `facts.platform` replaces process.platform in the tests.
-function detectRunner(env, facts) {
+// `allowSelfHosted` (the opt-in input) also accepts a self-hosted runner.
+function detectRunner(env, facts, allowSelfHosted = false) {
   const platform = (facts && facts.platform) || process.platform;
   if (platform !== 'linux') {
     return { supported: false, detail: `runner OS ${env.RUNNER_OS || platform} is not supported` };
   }
+  if (allowSelfHosted && env.RUNNER_ENVIRONMENT === 'self-hosted') return { supported: true };
   // Exactly github-hosted: an unset value is not proof of a hosted runner.
   if (env.RUNNER_ENVIRONMENT !== 'github-hosted') {
     return {

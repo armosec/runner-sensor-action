@@ -63,6 +63,15 @@ test('detectRunner skips Windows, macOS and self-hosted runners', () => {
   assert.match(unset.detail, /not set/);
 });
 
+test('detectRunner accepts a self-hosted Linux runner only with the opt-in', () => {
+  const env = jobEnv({ RUNNER_ENVIRONMENT: 'self-hosted' });
+  assert.deepEqual(identity.detectRunner(env, { platform: 'linux' }, true), { supported: true });
+  assert.equal(identity.detectRunner(env, { platform: 'linux' }, false).supported, false);
+  // The opt-in does not add other platforms or an unset environment.
+  assert.equal(identity.detectRunner(jobEnv({ RUNNER_ENVIRONMENT: 'self-hosted', RUNNER_OS: 'macOS' }), { platform: 'darwin' }, true).supported, false);
+  assert.equal(identity.detectRunner(jobEnv({ RUNNER_ENVIRONMENT: undefined }), { platform: 'linux' }, true).supported, false);
+});
+
 test('normaliseArch', () => {
   assert.equal(identity.normaliseArch('X64'), 'x64');
   assert.equal(identity.normaliseArch(undefined, 'aarch64'), 'arm64');

@@ -65,13 +65,25 @@ const PUT = [
 // path $D for a link afterwards.
 const PIN = 'cd -P -- "$D" 2>/dev/null && [ "$(pwd -P)" = "$D" ]';
 
+// Ends the script with exit 6 when the ARMO host agent is installed on the machine
+// (its deb or rpm package). The sensor uses the same paths, so a start would replace
+// the binary and the config of that agent, and they stay after the job.
+function refuseHostAgentLines(root = '') {
+  return [
+    `for d in ${['/etc', '/lib', '/usr/lib'].map((d) => `${root}${d}/systemd/system`).join(' ')}; do`,
+    '  if [ -e "$d/host-agent.service" ]; then echo "the ARMO host agent is installed on this machine" >&2; exit 6; fi',
+    'done',
+  ];
+}
+
 // The start script. `hd` is the work folder as the host sees it; `binSha` is
 // the sha256 of the agent binary as the action unpacked it (checked again
 // after root moved it out of reach of the job).
 // Exit 3: a package file is not what the action unpacked. Exit 4: the work
-// folder moved.
-function startScript(hd, binSha) {
+// folder moved. Exit 6: see refuseHostAgentLines (only with `refuseHostAgent`).
+function startScript(hd, binSha, { refuseHostAgent = false } = {}) {
   return [
+    ...(refuseHostAgent ? refuseHostAgentLines() : []),
     'set -e',
     `D=${shq(hd)}`,
     `BINSHA=${shq(binSha || '')}`,
@@ -580,6 +592,7 @@ module.exports = {
   shq,
   envFile,
   startScript,
+  refuseHostAgentLines,
   mirrorScript,
   endScript,
   writeWorkFiles,

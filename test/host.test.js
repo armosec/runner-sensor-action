@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { spawnSync } = require('node:child_process');
 const host = require('../src/host');
 const { fakeEngine, hostWrites, json } = require('./helpers');
 
@@ -385,4 +386,19 @@ test('readEndResult', () => {
   assert.deepEqual(host.readEndResult(dir), { exited: true, waitedMs: 1200 });
   fs.writeFileSync(path.join(dir, 'end.result'), 'timeout\n');
   assert.deepEqual(host.readEndResult(dir), { exited: false });
+});
+
+test('startScript on a machine with the ARMO host agent: exit 6 before anything is installed', () => {
+  const root = tmp();
+  const run = () => spawnSync('/bin/sh', ['-c', `set -e\n${host.refuseHostAgentLines(root).join('\n')}\nexit 0`]).status;
+  assert.equal(run(), 0);
+  for (const d of ['etc', 'lib', 'usr/lib']) {
+    const dir = path.join(root, d, 'systemd/system');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'host-agent.service'), '');
+    assert.equal(run(), 6, d);
+    fs.rmSync(path.join(dir, 'host-agent.service'));
+  }
+  assert.ok(host.startScript('/w', '', { refuseHostAgent: true }).startsWith(host.refuseHostAgentLines()[0]));
+  assert.doesNotMatch(host.startScript('/w'), /host-agent\.service/);
 });

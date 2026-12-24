@@ -141,11 +141,12 @@ an ARMO host, both over https, with no redirect. One try and one retry inside 10
 | `account-id` and `access-key` both empty (a fork pull request, Dependabot) | Notice, nothing sent, `reason` `no-credential` |
 | One of them empty | Warning that names the empty input |
 | `api-url` not allowed | Warning that names the value. Nothing sent |
-| Not Linux, or `RUNNER_ENVIRONMENT` is not `github-hosted` | `skipped-unsupported`, a notice |
+| Not Linux, or `RUNNER_ENVIRONMENT` is not `github-hosted` (`self-hosted` is accepted when `allow-self-hosted: true`) | `skipped-unsupported`, a notice |
 | In a container without the Docker socket (the `ubuntu-slim` shape) | `skipped-unsupported`, a notice that says to move the job |
 | `enabled: false` | `skipped-disabled` |
 | No package pinned, a bad checksum, a broken package | `never-started`, `binary-download-failed` |
 | Plain job without `sudo -n` | `never-started`, `unknown` (the message format has no code for it; the warning says that passwordless sudo is missing) |
+| Self-hosted runner on a machine with the ARMO host agent installed (`host-agent.service`) | `never-started`, `unknown`. Nothing is installed: the sensor uses the same paths as the host agent |
 | `container:` job: the Docker socket does not answer, or the launcher fails | `never-started`, `docker-missing`, with the launcher error |
 
 ## Known limits

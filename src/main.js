@@ -98,6 +98,7 @@ async function runMain(deps) {
 
   const apiUrl = gh.getInput('api-url', env) || 'api.armosec.io';
   const enabled = gh.getBooleanInput('enabled', true, env);
+  const allowSelfHosted = gh.getBooleanInput('allow-self-hosted', false, env);
   const timeoutSec = startTimeout(gh.getInput('start-timeout', env));
   const deadlineAt = startedMs + timeoutSec * 1000;
   const left = () => Math.max(1000, deadlineAt - d.now());
@@ -142,7 +143,7 @@ async function runMain(deps) {
   if (!enabled) {
     skip = { reason: 'skipped-disabled', detail: 'the workflow turned it off (enabled: false)' };
   } else {
-    const det = identity.detectRunner(env, d.facts);
+    const det = identity.detectRunner(env, d.facts, allowSelfHosted);
     if (!det.supported) {
       skip = { reason: 'skipped-unsupported', detail: det.detail };
     } else if (jobInContainer && !socket) {
@@ -304,14 +305,19 @@ async function runMain(deps) {
   mark('package');
   // The script holds the binary's own sha256, so root installs only the
   // bytes this step unpacked, even if the work folder changed since.
-  host.writeScript(workDir, 'start.sh', host.startScript(hostDir, got.binSha));
+  host.writeScript(workDir, 'start.sh', host.startScript(hostDir, got.binSha, { refuseHostAgent: env.RUNNER_ENVIRONMENT === 'self-hosted' }));
   const started = await runner.runScript(startPath, left());
   mark('unit');
   for (const a of started.attempts || []) gh.info(`ARMO: launcher ${host.describeAttempt(a)}.`);
   fs.rmSync(path.join(workDir, 'key'), { force: true });
   fs.rmSync(path.join(workDir, 'agent.env'), { force: true });
   if (!started.ok) {
-    // start.sh: exit 3 = a package file failed its check; 4 = the work folder moved.
+    // start.sh: exit 3 = a package file failed its check; 4 = the work folder moved;
+    // 6 = the ARMO host agent is installed on the machine.
+    if (started.code === 6) {
+      gh.saveState('delivery', '', env); // nothing was started: the post step leaves the machine alone
+      return fail('unknown', 'the ARMO host agent is already installed on this machine, and the sensor would replace its files. Remove the step from the jobs of this runner, or uninstall the host agent');
+    }
     let reason = runner.kind === 'launcher' ? 'docker-missing' : 'unknown';
     if (started.code === 3) reason = 'binary-download-failed';
     else if (started.code === 4) reason = 'unknown';

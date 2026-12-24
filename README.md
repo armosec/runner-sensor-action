@@ -58,6 +58,8 @@ single-CPU container runner), with a notice.
 Self-hosted Linux runners are experimental: set `allow-self-hosted: true`. The runner needs the
 same things as a hosted one: passwordless `sudo` and systemd for a plain job, or the Docker socket
 for a `container:` job.
+On a machine that stays after the job, run one job at a time: a second job on the same machine stops
+the sensor of the first one. On a machine that already has the ARMO host agent, the sensor does not start.
 When the action cannot start the sensor, the job shows "not monitored" with the reason.
 
 GitHub runs no JavaScript action in two kinds of `container:` jobs, so this step cannot run there:

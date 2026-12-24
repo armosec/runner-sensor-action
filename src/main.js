@@ -26,6 +26,8 @@ const report = require('./report');
 const docker = require('./docker');
 const host = require('./host');
 const pkgmod = require('./package');
+const cluster = require('./cluster');
+const pod = require('./pod');
 const ctx = require('./context');
 
 const DISCOVERY_TIMEOUT_MS = 5000;
@@ -85,6 +87,9 @@ async function runMain(deps) {
       hostname: os.hostname,
       randomHex: undefined,
       now: Date.now,
+      clusterDns: undefined, // DNS of the cluster (runner pods on Kubernetes)
+      mountNamespace: pod.mountNamespace,
+      hasPodMode: pod.hasPodMode,
     },
     deps || {},
   );
@@ -98,6 +103,7 @@ async function runMain(deps) {
 
   const apiUrl = gh.getInput('api-url', env) || 'api.armosec.io';
   const enabled = gh.getBooleanInput('enabled', true, env);
+  const allowSelfHosted = gh.getBooleanInput('allow-self-hosted', false, env);
   const timeoutSec = startTimeout(gh.getInput('start-timeout', env));
   const deadlineAt = startedMs + timeoutSec * 1000;
   const left = () => Math.max(1000, deadlineAt - d.now());
@@ -139,10 +145,25 @@ async function runMain(deps) {
   let skip; // { reason, detail }
   const socket = d.dockerSocket();
   const jobInContainer = d.inContainer();
+  const onKubernetes = cluster.isKubernetesRunner(env, (d.facts && d.facts.platform) || process.platform);
+  // A runner pod with its own Docker daemon (ARC dind mode): the sensor runs in the pod.
+  let api = d.api;
+  let podDaemon = false;
+  if (enabled && env.RUNNER_ENVIRONMENT === 'self-hosted' && socket) {
+    api = api || docker.connect(socket);
+    podDaemon = await pod.isPodDaemon(api, { hostname: d.hostname(), runnerName: env.RUNNER_NAME, inJobContainer: !onKubernetes }, Math.min(3000, left()));
+  }
   if (!enabled) {
     skip = { reason: 'skipped-disabled', detail: 'the workflow turned it off (enabled: false)' };
+  } else if (onKubernetes || podDaemon) {
+    // The node-agent already reports this pod: a second sensor would report everything twice.
+    const found = await cluster.findNodeAgent(d.clusterDns);
+    const c = cluster.describe(found, podDaemon);
+    if (found === true || !podDaemon || !allowSelfHosted) skip = { reason: 'skipped-unsupported', detail: c.detail, outcome: c.reason, summary: c.summary };
+    // allow-self-hosted asks for the sensor: a gap is worse than a second incident.
+    else if (found === undefined) gh.notice('ARMO: the step could not check if the ARMO node-agent is installed in the cluster, so it starts the sensor in this pod. If the node-agent is installed, an attack can show two incidents. In that case, remove allow-self-hosted.');
   } else {
-    const det = identity.detectRunner(env, d.facts);
+    const det = identity.detectRunner(env, d.facts, allowSelfHosted);
     if (!det.supported) {
       skip = { reason: 'skipped-unsupported', detail: det.detail };
     } else if (jobInContainer && !socket) {
@@ -202,8 +223,10 @@ async function runMain(deps) {
   if (skip) {
     await launching;
     gh.saveState('launch', skip.reason, env);
-    outcome(env, 'skipped');
-    if (skip.reason === 'skipped-unsupported') gh.notice(`ARMO protection does not run on this runner: ${skip.detail}.`);
+    outcome(env, 'skipped', skip.outcome);
+    if (skip.summary) gh.addSummary(`### ARMO protection\n\n${skip.summary}\n`, env);
+    if (skip.outcome === 'node-agent') gh.notice(`ARMO: ${skip.detail}.`);
+    else if (skip.reason === 'skipped-unsupported') gh.notice(`ARMO protection does not run on this runner: ${skip.detail}.`);
     else gh.info(`ARMO: ${skip.detail}.`);
     return { launch: skip.reason };
   }
@@ -231,8 +254,8 @@ async function runMain(deps) {
   if (!pkg) return failAfterReport('binary-download-failed', `no sensor package is pinned for ${arch} in this action release`);
 
   // 5. How to reach the host: sudo on a plain job, the launcher in a container: job.
-  if (jobInContainer) {
-    const api = d.api || docker.connect(socket);
+  if (jobInContainer && !(podDaemon && onKubernetes)) {
+    api = api || docker.connect(socket);
     let self;
     try {
       self = await host.inspectSelf(api, d.hostname(), workDir, Math.min(5000, left()));
@@ -240,17 +263,23 @@ async function runMain(deps) {
       self = { ok: false, detail: (err && err.code) || 'the Docker socket does not answer' };
     }
     if (!self.ok) return failAfterReport('docker-missing', self.detail);
-    runner = host.launcherRunner(api, { image: self.image, hostDir: self.hostDir, workDir, arch, now: d.now });
+    runner = podDaemon
+      ? pod.podRunner(api, { hostDir: self.hostDir, workDir, arch, now: d.now })
+      : host.launcherRunner(api, { image: self.image, hostDir: self.hostDir, workDir, arch, now: d.now });
     // The host path is not saved: the runner rewrites host paths in the state
     // of a container: job. The post step asks Docker again.
-    gh.saveState('delivery', 'launcher', env);
+    gh.saveState('delivery', runner.kind, env);
+  } else if (podDaemon) {
+    // The runner container and the dind container share the work folder, at the same path.
+    runner = pod.podRunner(api, { hostDir: workDir, workDir, arch, now: d.now });
+    gh.saveState('delivery', 'pod', env);
   } else {
     runner = host.sudoRunner(d.exec);
     const ok = runner.available(left());
     if (!ok.ok) return failAfterReport('unknown', ok.detail);
     gh.saveState('delivery', 'sudo', env);
   }
-  const hostDir = runner.kind === 'launcher' ? runner.hostDir : workDir;
+  const hostDir = runner.hostDir || workDir;
   // The launcher container is created now, while the package downloads.
   if (runner.prepare) runner.prepare(path.join(workDir, 'start.sh'), left());
   mark('host-access');
@@ -280,7 +309,8 @@ async function runMain(deps) {
     // environment.
     agentEnv.X_API_KEY = accessKey;
   }
-  host.writeWorkFiles(workDir, { env: agentEnv, accessKey });
+  if (runner.kind === 'pod') agentEnv.ARMO_POD_MNTNS = d.mountNamespace();
+  host.writeWorkFiles(workDir, { env: agentEnv, accessKey, envText: runner.kind === 'pod' ? pod.shellEnv(agentEnv) : undefined });
   const startPath = path.join(workDir, 'start.sh');
 
   // 7. Wait for the "start attempted" answer: a rejected credential stops here.
@@ -299,20 +329,37 @@ async function runMain(deps) {
     fs.rmSync(path.join(workDir, 'agent.env'), { force: true });
     return fail(got.reason, got.detail);
   }
+  if (runner.kind === 'pod' && !d.hasPodMode(path.join(workDir, 'pkg', 'host-agent'))) {
+    fs.rmSync(path.join(workDir, 'key'), { force: true });
+    fs.rmSync(path.join(workDir, 'agent.env'), { force: true });
+    return fail('unknown', 'this sensor version cannot run in a runner pod');
+  }
   if (!pkg.sha256) gh.warning('The sensor package has no pinned checksum (test package).');
   gh.saveState('sensor-ref', agentEnv.ARMO_SENSOR_REF || `sha256:${got.sha256}`, env);
   mark('package');
   // The script holds the binary's own sha256, so root installs only the
   // bytes this step unpacked, even if the work folder changed since.
-  host.writeScript(workDir, 'start.sh', host.startScript(hostDir, got.binSha));
+  host.writeScript(workDir, 'start.sh', runner.kind === 'pod' ? pod.podScript(hostDir, got.binSha) : host.startScript(hostDir, got.binSha, {
+    refuseNode: runner.kind === 'launcher' && env.RUNNER_ENVIRONMENT === 'self-hosted',
+    refuseHostAgent: env.RUNNER_ENVIRONMENT === 'self-hosted',
+  }));
   const started = await runner.runScript(startPath, left());
   mark('unit');
   for (const a of started.attempts || []) gh.info(`ARMO: launcher ${host.describeAttempt(a)}.`);
   fs.rmSync(path.join(workDir, 'key'), { force: true });
   fs.rmSync(path.join(workDir, 'agent.env'), { force: true });
   if (!started.ok) {
-    // start.sh: exit 3 = a package file failed its check; 4 = the work folder moved.
-    let reason = runner.kind === 'launcher' ? 'docker-missing' : 'unknown';
+    // start.sh: exit 3 = a package file failed its check; 4 = the work folder moved;
+    // 5 = the host is a Kubernetes node; 6 = the ARMO host agent is installed there.
+    if (started.code === 5) {
+      gh.saveState('delivery', '', env); // nothing to stop: the post step leaves the node alone
+      return fail('unknown', 'the Docker socket of this job belongs to a Kubernetes node, and the sensor must not run on the node. Install the ARMO node-agent in the cluster to monitor its runners');
+    }
+    if (started.code === 6) {
+      gh.saveState('delivery', '', env); // nothing was started: the post step leaves the machine alone
+      return fail('unknown', 'the ARMO host agent is already installed on this machine, and the sensor would replace its files. Remove the step from the jobs of this runner, or uninstall the host agent');
+    }
+    let reason = runner.kind === 'sudo' ? 'unknown' : 'docker-missing';
     if (started.code === 3) reason = 'binary-download-failed';
     else if (started.code === 4) reason = 'unknown';
     return fail(reason, `the host start failed: ${started.detail}`);

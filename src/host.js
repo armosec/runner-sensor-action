@@ -69,8 +69,57 @@ const PIN = 'cd -P -- "$D" 2>/dev/null && [ "$(pwd -P)" = "$D" ]';
 // the sha256 of the agent binary as the action unpacked it (checked again
 // after root moved it out of reach of the job).
 // Exit 3: a package file is not what the action unpacked. Exit 4: the work
-// folder moved.
-function startScript(hd, binSha) {
+// folder moved. Exit 5: see refuseNodeLines (only with `refuseNode`). Exit 6:
+// see refuseHostAgentLines (only with `refuseHostAgent`).
+function startScript(hd, binSha, { refuseNode = false, refuseHostAgent = false } = {}) {
+  return [
+    ...(refuseNode ? refuseNodeLines() : []),
+    ...(refuseHostAgent ? refuseHostAgentLines() : []),
+    ...installLines(hd, binSha, {
+      files: ['key', 'agent.env', 'mirror.sh'],
+      // An earlier start in the same job: stop it before its files go. Only
+      // when a unit exists: systemctl on an unknown unit costs time.
+      stopOld: [
+        `if systemctl list-units --all --plain --no-legend ${UNIT}.service ${MIRROR_UNIT}.service | grep -q .; then`,
+        `  systemctl stop ${UNIT} ${MIRROR_UNIT} 2>/dev/null || true`,
+        `  systemctl reset-failed ${UNIT} ${MIRROR_UNIT} 2>/dev/null || true`,
+        'fi',
+      ],
+    }),
+    ...UNIT_LINES,
+    '',
+  ].join('\n');
+}
+
+// Ends the script with exit 5 when the host is a Kubernetes node. A `container:`
+// job of a runner pod that uses the node's Docker looks like one on a VM, but the
+// sensor would run on the node and report every pod. A kubelet in a PID namespace
+// of its own is a test cluster in Docker (kind), not this host's.
+function refuseNodeLines(proc = '/proc') {
+  return [
+    `for p in ${proc}/[0-9]*; do`,
+    '  case "$(cat "$p/comm" 2>/dev/null)" in kubelet|kubelite|k3s-server|k3s-agent) ;; *) continue ;; esac',
+    `  if [ "$(readlink "$p/ns/pid")" = "$(readlink ${proc}/1/ns/pid)" ]; then echo "this host is a Kubernetes node" >&2; exit 5; fi`,
+    'done',
+  ];
+}
+
+// Ends the script with exit 6 when the ARMO host agent is installed on the machine
+// (its deb or rpm package). The sensor uses the same paths, so a start would replace
+// the binary and the config of that agent, and they stay after the job.
+function refuseHostAgentLines(root = '') {
+  return [
+    `for d in ${['/etc', '/lib', '/usr/lib'].map((d) => `${root}${d}/systemd/system`).join(' ')}; do`,
+    '  if [ -e "$d/host-agent.service" ]; then echo "the ARMO host agent is installed on this machine" >&2; exit 6; fi',
+    'done',
+  ];
+}
+
+// The part of the start that a host and a runner pod (src/pod.js) share: check
+// the package files, install them, and put the key in a root-only folder.
+// `files`: the files of the action itself, next to pkg/.
+function installLines(hd, binSha, { files, stopOld = [] }) {
+  const own = files.join(' ');
   return [
     'set -e',
     `D=${shq(hd)}`,
@@ -81,14 +130,9 @@ function startScript(hd, binSha) {
     // a date without %3N gives 0, and the parts are computed in Node.
     `ms() { v=$(date +%s%3N 2>/dev/null) || v=0; case "$v" in *[!0-9]*|'') v=0 ;; esac; echo "$v"; }`,
     't0=$(ms)',
-    // An earlier start in the same job: stop it before its files go. Only
-    // when a unit exists: systemctl on an unknown unit costs time.
-    `if systemctl list-units --all --plain --no-legend ${UNIT}.service ${MIRROR_UNIT}.service | grep -q .; then`,
-    `  systemctl stop ${UNIT} ${MIRROR_UNIT} 2>/dev/null || true`,
-    `  systemctl reset-failed ${UNIT} ${MIRROR_UNIT} 2>/dev/null || true`,
-    'fi',
+    ...stopOld,
     't1=$(ms)',
-    // All six input files are in folders the job can change. Move them (no
+    // All input files are in folders the job can change. Move them (no
     // copy: the binary is large) into a new root-only staging folder first.
     // Only there, where the job cannot swap them any more, check that each is
     // a regular file (not a link), that the binary is the one the action
@@ -103,13 +147,13 @@ function startScript(hd, binSha) {
     // cleans $S. A SIGKILL skips all traps; the end script removes leftovers.
     "trap 'exit 143' TERM; trap 'exit 130' INT; trap 'exit 129' HUP",
     '( cd -P -- pkg && [ "$(pwd -P)" = "$D/pkg" ] && for f in host-agent config.json ig-config.yaml; do mv -fT "$f" "$S/$f"; done ) || { echo "the package folder moved" >&2; exit 4; }',
-    'for f in key agent.env mirror.sh; do mv -fT "$f" "$S/$f"; done',
-    'for f in host-agent config.json ig-config.yaml key agent.env mirror.sh; do',
+    `for f in ${own}; do mv -fT "$f" "$S/$f"; done`,
+    `for f in host-agent config.json ig-config.yaml ${own}; do`,
     '  if [ -L "$S/$f" ] || [ ! -f "$S/$f" ]; then echo "$f is not a regular file" >&2; exit 3; fi',
     'done',
-    'if [ -n "$BINSHA" ] && ! echo "$BINSHA  $S/host-agent" | sha256sum -c --status; then echo "host-agent changed after the checksum check" >&2; exit 3; fi',
+    'if [ -n "$BINSHA" ] && ! echo "$BINSHA  $S/host-agent" | sha256sum -c >/dev/null 2>&1; then echo "host-agent changed after the checksum check" >&2; exit 3; fi',
     'chown 0:0 "$S"/*',
-    'chmod 0755 "$S/host-agent" "$S/mirror.sh"',
+    'chmod 0755 "$S/host-agent"',
     'chmod 0644 "$S/config.json" "$S/ig-config.yaml"',
     'chmod 0400 "$S/key" "$S/agent.env"',
     'mkdir -p /etc/host-agent /root/.ig',
@@ -123,28 +167,30 @@ function startScript(hd, binSha) {
     `install -d -m 0700 ${KEY_DIR}`,
     `mv -fT "$S/key" ${KEY_FILE}`,
     `mv -fT "$S/agent.env" ${ENV_FILE}`,
-    `mv -fT "$S/mirror.sh" ${RUN_DIR}/mirror.sh`,
+    `if [ -f "$S/mirror.sh" ]; then mv -fT "$S/mirror.sh" ${RUN_DIR}/mirror.sh; fi`,
     'rmdir "$S"',
     `rm -f ${RUN_DIR}/status.json ${RUN_DIR}/.status.mirrored ${LOG_FILE} unit.state unit.final status.json log-ready end.result`,
     't3=$(ms)',
-    // Restart after a crash, not after the job-end signal (SIGUSR1). No
-    // --collect: a failed unit stays loaded, so its exit status and restart
-    // count stay readable. The job end is a stop request: systemd sends
-    // SIGUSR1 to the main process only (KillMode=mixed), never restarts a
-    // stopped unit, and kills what is left after 5 s (the flush wait).
-    // --no-block: do not wait for systemd's job queue.
-    `systemd-run --quiet --no-block --unit=${UNIT} -p Restart=on-failure -p RestartSec=1 ` +
-      `-p RestartPreventExitStatus=SIGUSR1 -p KillMode=mixed -p KillSignal=SIGUSR1 -p TimeoutStopSec=5 ` +
-      `-p UMask=0077 -p EnvironmentFile=${ENV_FILE} ` +
-      `-p StandardOutput=append:${LOG_FILE} -p StandardError=append:${LOG_FILE} /usr/sbin/host-agent`,
-    `systemd-run --quiet --no-block --unit=${MIRROR_UNIT} --collect -p UMask=0022 /bin/sh ${RUN_DIR}/mirror.sh "$D"`,
-    't4=$(ms)',
-    // Raw stamps only: no arithmetic after the units started, so a timing
-    // problem can never turn a good start into a failed one.
-    'echo "$t0 $t1 $t2 $t3 $t4" | put start.times || true',
-    '',
-  ].join('\n');
+  ];
 }
+
+const UNIT_LINES = [
+  // Restart after a crash, not after the job-end signal (SIGUSR1). No
+  // --collect: a failed unit stays loaded, so its exit status and restart
+  // count stay readable. The job end is a stop request: systemd sends
+  // SIGUSR1 to the main process only (KillMode=mixed), never restarts a
+  // stopped unit, and kills what is left after 5 s (the flush wait).
+  // --no-block: do not wait for systemd's job queue.
+  `systemd-run --quiet --no-block --unit=${UNIT} -p Restart=on-failure -p RestartSec=1 ` +
+    `-p RestartPreventExitStatus=SIGUSR1 -p KillMode=mixed -p KillSignal=SIGUSR1 -p TimeoutStopSec=5 ` +
+    `-p UMask=0077 -p EnvironmentFile=${ENV_FILE} ` +
+    `-p StandardOutput=append:${LOG_FILE} -p StandardError=append:${LOG_FILE} /usr/sbin/host-agent`,
+  `systemd-run --quiet --no-block --unit=${MIRROR_UNIT} --collect -p UMask=0022 /bin/sh ${RUN_DIR}/mirror.sh "$D"`,
+  't4=$(ms)',
+  // Raw stamps only: no arithmetic after the units started, so a timing
+  // problem can never turn a good start into a failed one.
+  'echo "$t0 $t1 $t2 $t3 $t4" | put start.times || true',
+];
 
 // "stop-old 3 install 40 key 12 units 210" (ms), or undefined.
 function readStartTimes(dir, fsx) {
@@ -245,7 +291,9 @@ function endScript(hd, waitSec) {
 
 // Writes the files the start script needs into the work folder (as the job
 // sees it). The key and env files are 0600 and the start script moves them.
-function writeWorkFiles(dir, { env, accessKey }) {
+// `envText` replaces the systemd form of the environment file (a runner pod has
+// no systemd).
+function writeWorkFiles(dir, { env, accessKey, envText }) {
   fs.mkdirSync(dir, { recursive: true });
   const w = (name, content, mode) => {
     const p = path.join(dir, name);
@@ -253,7 +301,7 @@ function writeWorkFiles(dir, { env, accessKey }) {
     fs.writeFileSync(p, content, { mode });
   };
   w('key', accessKey, 0o600);
-  w('agent.env', envFile(env), 0o600);
+  w('agent.env', envText || envFile(env), 0o600);
   w('mirror.sh', mirrorScript(), 0o644);
 }
 
@@ -509,7 +557,7 @@ function readUnitState(dir, fsx, name = 'unit.state') {
       state: out.ActiveState,
       restarts,
       lastRestartAt,
-      exitStatus: out.ExecMainStatus === undefined ? undefined : Number(out.ExecMainStatus),
+      exitStatus: out.ExecMainStatus ? Number(out.ExecMainStatus) : undefined,
     };
   } catch (err) {
     return undefined;
@@ -573,6 +621,16 @@ function readEndResult(dir, fsx) {
 
 module.exports = {
   UNIT,
+  RUN_DIR,
+  KEY_DIR,
+  RUN_STAGE,
+  LOG_FILE,
+  MIRROR_SLOW_SEC,
+  HOST_ROOT,
+  PUT,
+  apiError,
+  lastLine,
+  installLines,
   KEY_FILE,
   ENV_FILE,
   READY_LINE,
@@ -580,6 +638,7 @@ module.exports = {
   shq,
   envFile,
   startScript,
+  refuseNodeLines, refuseHostAgentLines,
   mirrorScript,
   endScript,
   writeWorkFiles,

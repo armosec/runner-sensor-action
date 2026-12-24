@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { spawnSync } = require('node:child_process');
 const host = require('../src/host');
 const { fakeEngine, hostWrites, json } = require('./helpers');
 
@@ -29,7 +30,7 @@ test('startScript: unit with restart on failure, not after SIGUSR1; key moved to
   const pinAt = s.indexOf('cd -P -- "$D" 2>/dev/null && [ "$(pwd -P)" = "$D" ] || {');
   const moveAt = s.indexOf('mv -fT "$f" "$S/$f"');
   const checkAt = s.indexOf('if [ -L "$S/$f" ] || [ ! -f "$S/$f" ]');
-  const shaAt = s.indexOf('sha256sum -c --status');
+  const shaAt = s.indexOf('sha256sum -c');
   const chownAt = s.indexOf('chown 0:0 "$S"/*');
   assert.ok(pinAt > 0 && pinAt < moveAt && moveAt < checkAt && checkAt < shaAt && shaAt < chownAt, s);
   assert.match(s, /exit 4; \}/);
@@ -385,4 +386,37 @@ test('readEndResult', () => {
   assert.deepEqual(host.readEndResult(dir), { exited: true, waitedMs: 1200 });
   fs.writeFileSync(path.join(dir, 'end.result'), 'timeout\n');
   assert.deepEqual(host.readEndResult(dir), { exited: false });
+});
+
+test('startScript on a Kubernetes node: exit 5 before anything is installed; a kubelet of kind is not the host\'s', () => {
+  const run = (procs) => {
+    const proc = fs.mkdtempSync(path.join(os.tmpdir(), 'proc-'));
+    for (const [pid, [comm, ns]] of Object.entries(procs)) {
+      fs.mkdirSync(path.join(proc, pid, 'ns'), { recursive: true });
+      fs.writeFileSync(path.join(proc, pid, 'comm'), `${comm}\n`);
+      fs.symlinkSync(`pid:[${ns}]`, path.join(proc, pid, 'ns/pid'));
+    }
+    return spawnSync('/bin/sh', ['-c', `set -e\n${host.refuseNodeLines(proc).join('\n')}\nexit 0`]).status;
+  };
+  assert.equal(run({ 1: ['systemd', 1], 20: ['dockerd', 1] }), 0);
+  assert.equal(run({ 1: ['systemd', 1], 20: ['kubelet', 1] }), 5);
+  assert.equal(run({ 1: ['systemd', 1], 20: ['k3s-server', 1] }), 5);
+  assert.equal(run({ 1: ['systemd', 1], 20: ['kubelet', 2] }), 0);
+  assert.ok(host.startScript('/w', '', { refuseNode: true }).startsWith(host.refuseNodeLines()[0]));
+  assert.doesNotMatch(host.startScript('/w'), /kubelet/);
+});
+
+test('startScript on a machine with the ARMO host agent: exit 6 before anything is installed', () => {
+  const root = tmp();
+  const run = () => spawnSync('/bin/sh', ['-c', `set -e\n${host.refuseHostAgentLines(root).join('\n')}\nexit 0`]).status;
+  assert.equal(run(), 0);
+  for (const d of ['etc', 'lib', 'usr/lib']) {
+    const dir = path.join(root, d, 'systemd/system');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'host-agent.service'), '');
+    assert.equal(run(), 6, d);
+    fs.rmSync(path.join(dir, 'host-agent.service'));
+  }
+  assert.ok(host.startScript('/w', '', { refuseHostAgent: true }).startsWith(host.refuseHostAgentLines()[0]));
+  assert.doesNotMatch(host.startScript('/w'), /host-agent\.service/);
 });

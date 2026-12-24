@@ -234,6 +234,37 @@ test('container: job, the launcher cannot run: not monitored with the launcher e
   assert.match(fs.readFileSync(env.GITHUB_STEP_SUMMARY, 'utf8'), /Not monitored/);
 });
 
+for (const [name, extra, refuses] of [
+  ['self-hosted', { RUNNER_ENVIRONMENT: 'self-hosted', 'INPUT_ALLOW-SELF-HOSTED': 'true' }, true],
+  ['GitHub-hosted', {}, false],
+]) {
+  test(`container: job, ${name}: the start script ${refuses ? 'refuses' : 'does not check for'} a Kubernetes node`, async () => {
+    const env = Object.assign(pkgEnv(), extra);
+    const api = fakeEngine({ 'GET /containers/jobctr': selfInspect(env), 'GET /info': json(200, { Name: 'node-1', OperatingSystem: 'Ubuntu 24.04' }) }, () => 5);
+    const r = await runMain(deps(env, fakeFetch([200]), { api, inContainer: () => true, hostname: () => 'jobctr' }));
+    assert.equal(fs.readFileSync(path.join(workDir(env), 'start.sh'), 'utf8').includes('kubelet'), refuses);
+    assert.equal(r.reason, 'unknown');
+    assert.equal(readKv(env.GITHUB_OUTPUT).status, 'not-protected');
+    assert.ok(!fs.existsSync(path.join(workDir(env), 'key')));
+    assert.equal(api.calls.filter((c) => c.path.endsWith('/start')).length, 1, 'not run a second time');
+    const p = await runPost({ env: postEnv(env), fetchImpl: fakeFetch([200]), api, dockerSocket: () => '/s', hostname: () => 'jobctr' });
+    assert.equal(p.sent, true);
+    assert.equal(api.calls.filter((c) => c.path.endsWith('/start')).length, 1, 'the post step starts nothing on the node');
+  });
+}
+
+test('self-hosted machine with the ARMO host agent: nothing starts, and the post step leaves it alone', async () => {
+  const env = Object.assign(pkgEnv(), { RUNNER_ENVIRONMENT: 'self-hosted', 'INPUT_ALLOW-SELF-HOSTED': 'true' });
+  const api = fakeEngine({ 'GET /containers/jobctr': selfInspect(env), 'GET /info': json(200, { Name: 'vm-1', OperatingSystem: 'Ubuntu 24.04' }) }, () => 6);
+  const r = await runMain(deps(env, fakeFetch([200]), { api, inContainer: () => true, hostname: () => 'jobctr' }));
+  assert.ok(fs.readFileSync(path.join(workDir(env), 'start.sh'), 'utf8').includes('host-agent.service'));
+  assert.equal(r.reason, 'unknown');
+  assert.equal(readKv(env.GITHUB_OUTPUT).status, 'not-protected');
+  const p = await runPost({ env: postEnv(env), fetchImpl: fakeFetch([200]), api, dockerSocket: () => '/s', hostname: () => 'jobctr' });
+  assert.equal(p.sent, true);
+  assert.equal(api.calls.filter((c) => c.path.endsWith('/start')).length, 1, 'the post step starts nothing on the machine');
+});
+
 test('container without the Docker socket (ubuntu-slim shape): skipped-unsupported', async () => {
   const f = fakeFetch([200]);
   const r = await runMain(deps(pkgEnv(), f, { dockerSocket: () => '', inContainer: () => true }));
@@ -349,6 +380,14 @@ test('unsupported runner and enabled: false', async () => {
   assert.equal(mac.launch, 'skipped-unsupported');
   const off = await runMain(deps(jobEnv({ INPUT_ENABLED: 'false' }), fakeFetch([200]), { exec: fakeExec() }));
   assert.equal(off.launch, 'skipped-disabled');
+});
+
+test('self-hosted runner: skipped by default, started with allow-self-hosted', async () => {
+  const skipped = await runMain(deps(jobEnv({ RUNNER_ENVIRONMENT: 'self-hosted' }), fakeFetch([200]), { exec: fakeExec() }));
+  assert.equal(skipped.launch, 'skipped-unsupported');
+  const env = pkgEnv({ RUNNER_ENVIRONMENT: 'self-hosted', 'INPUT_ALLOW-SELF-HOSTED': 'true' });
+  const r = await runMain(deps(env, fakeFetch([200]), { exec: plainHost(env) }));
+  assert.equal(r.started, true);
 });
 
 test('start-up deadline: start-timeout; post reports never-started', async () => {

@@ -135,7 +135,7 @@ async function runMain(deps) {
     return { launch: 'no-credential' };
   }
   if (!report.apiHostAllowed(apiUrl)) {
-    gh.warning(`ARMO protection is off for this job: the input api-url ("${report.apiHostPort(apiUrl) || apiUrl}") is not an ARMO API host, for example api.armosec.io. Nothing is sent.`);
+    gh.warning(`ARMO protection is off for this job: the input api-url ("${report.apiHostPort(apiUrl) || apiUrl}") is not an ARMO API host, for example api.armosec.io or api.us.armosec.io. Nothing is sent.`);
     gh.saveState('launch', 'api-url-not-allowed', env);
     outcome(env, 'not-protected', 'api-url-not-allowed');
     return { launch: 'api-url-not-allowed' };

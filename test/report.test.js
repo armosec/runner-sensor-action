@@ -15,6 +15,8 @@ test('discoverReceiver reads event-receiver-http', async () => {
 test('discoverReceiver refuses a receiver outside the ARMO domain', async () => {
   const other = async () => ({ ok: true, status: 200, json: async () => ({ response: { 'event-receiver-http': 'https://report.example.com' } }) });
   await assert.rejects(report.discoverReceiver('api-test.armosec.io', other, 1000), /not an ARMO host/);
+  const us = async () => ({ ok: true, status: 200, json: async () => ({ response: { 'event-receiver-http': 'https://cloud-report.us.armosec.io' } }) });
+  assert.equal(await report.discoverReceiver('api.us.armosec.io', us, 1000), 'https://cloud-report.us.armosec.io');
 });
 
 test('apiHostPort keeps only the host and port', () => {
@@ -26,10 +28,13 @@ test('apiHostPort keeps only the host and port', () => {
 });
 
 test('apiHostAllowed: ARMO API hosts over https only', () => {
-  for (const ok of ['api.armosec.io', 'api-us.armosec.io', 'api-dev.armosec.io', 'https://api.armosec.io/', 'API.ARMOSEC.IO']) {
+  for (const ok of ['api.armosec.io', 'api.us.armosec.io', 'https://api.us.armosec.io/', 'API.US.ARMOSEC.IO', 'api-dev.armosec.io', 'api-stage.armosec.io', 'https://api.armosec.io/', 'API.ARMOSEC.IO']) {
     assert.equal(report.apiHostAllowed(ok), true, ok);
   }
-  for (const bad of ['api.example.com', 'http://api.armosec.io', 'api.armosec.io.example.com', 'evilapi.armosec.io', '', 'cloud-report.armosec.io', 'api.armosec.io@example.com', 'ftp://api.armosec.io']) {
+  for (const bad of ['api.example.com', 'http://api.armosec.io', 'api.armosec.io.example.com', 'evilapi.armosec.io', '', 'cloud-report.armosec.io', 'api.armosec.io@example.com', 'ftp://api.armosec.io',
+    // The region is one plain label between api and armosec.io, never another host.
+    'api.us.armosec.io.example.com', 'evilapi.us.armosec.io', 'http://api.us.armosec.io', 'api.us.armosec.io@example.com', 'cloud-report.us.armosec.io',
+    'us.armosec.io', 'api..armosec.io', 'api.-us.armosec.io', 'api.us-.armosec.io', 'api.a.b.armosec.io', 'api.us.evilarmosec.io', 'api.usarmosec.io', 'api.us.armosec.io.']) {
     assert.equal(report.apiHostAllowed(bad), false, bad);
   }
 });

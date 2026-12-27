@@ -350,7 +350,8 @@ async function runMain(deps) {
   fs.rmSync(path.join(workDir, 'agent.env'), { force: true });
   if (!started.ok) {
     // start.sh: exit 3 = a package file failed its check; 4 = the work folder moved;
-    // 5 = the host is a Kubernetes node; 6 = the ARMO host agent is installed there.
+    // 5 = the host is a Kubernetes node; 6 = the ARMO host agent is installed there;
+    // 7 = the runner pod has hostPID or shareProcessNamespace (src/pod.js).
     if (started.code === 5) {
       gh.saveState('delivery', '', env); // nothing to stop: the post step leaves the node alone
       return fail('unknown', 'the Docker socket of this job belongs to a Kubernetes node, and the sensor must not run on the node. Install the ARMO node-agent in the cluster to monitor its runners');
@@ -358,6 +359,10 @@ async function runMain(deps) {
     if (started.code === 6) {
       gh.saveState('delivery', '', env); // nothing was started: the post step leaves the machine alone
       return fail('unknown', 'the ARMO host agent is already installed on this machine, and the sensor would replace its files. Remove the step from the jobs of this runner, or uninstall the host agent');
+    }
+    if (started.code === 7) {
+      gh.saveState('delivery', '', env); // nothing was started: the post step has nothing to stop
+      return fail('unknown', 'the runner pod uses hostPID or shareProcessNamespace, and the sensor cannot run in such a pod. Remove these settings from the pod template of the runner scale set, or install the ARMO node-agent in the cluster');
     }
     let reason = runner.kind === 'sudo' ? 'unknown' : 'docker-missing';
     if (started.code === 3) reason = 'binary-download-failed';

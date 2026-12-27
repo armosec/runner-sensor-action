@@ -259,6 +259,22 @@ test('ARC dind pod: the script ends early: not protected, the container is remov
   assert.ok(api.calls.at(-1).method === 'DELETE');
 });
 
+test('ARC dind pod with hostPID or shareProcessNamespace: the message names the pod settings, not the host agent; post starts nothing', async (t) => {
+  const lines = [];
+  const env = podEnv();
+  const code = Number(/PID 1 is not in the dind container[^\n]*exit (\d+);/.exec(pod.containerBody([], 'x64').Cmd.join('\n'))[1]);
+  const api = dind(env, { onStart: () => {}, state: { Running: false, ExitCode: code } });
+  t.mock.method(process.stdout, 'write', (s) => { lines.push(String(s)); return true; });
+  const res = await runMain(deps(env, api));
+  t.mock.restoreAll();
+  assert.equal(res.reason, 'unknown');
+  assert.equal(h.readKv(env.GITHUB_OUTPUT).status, 'not-protected');
+  assert.match(lines.join(''), /::warning[^\n]*hostPID or shareProcessNamespace/);
+  assert.doesNotMatch(lines.join(''), /::warning[^\n]*host agent/);
+  await runPost({ env: h.postEnv(env), api, fetchImpl: h.fakeFetch(), hostname: () => POD });
+  assert.equal(api.calls.filter((c) => c.path.endsWith('/start')).length, 1, 'the post step starts nothing');
+});
+
 test('ARC dind pod, a sensor without pod mode: never started, the key is deleted', async () => {
   const env = podEnv({ 'INPUT_SENSOR-PACKAGE': h.makePackage('zst') });
   const api = dind(env);

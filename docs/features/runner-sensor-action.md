@@ -175,6 +175,10 @@ The notice and the job summary say which one it is. The check says that the node
 installed, not that it monitors this job: the node-agent reports each job itself, and ARMO shows
 that coverage. The `launch` message stays `skipped-unsupported`, which does not change it.
 
+With no node-agent and no Docker in the pod (no socket, no `DOCKER_HOST`), only the node-agent can protect the job. The
+`launch` message then also has `unit.attributes.unsupported: arc-kubernetes-no-agent`, so that ARMO can ask for the
+node-agent. It is not sent when the lookup gives no clear answer.
+
 Limits: a node-agent in a namespace other than `kubescape` is `node-agent-not-found`; one that is
 installed but down, or that excludes the runner's namespace or node, is still `node-agent`.
 A `container:` job in dind mode does not get the cluster's variables, so the step knows the pod from

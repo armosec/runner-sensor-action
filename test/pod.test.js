@@ -218,18 +218,21 @@ test('ARC dind pod, container: job: the work folder is the daemon\'s path', asyn
   assert.equal(p.sensor.state, 'running');
 });
 
-for (const [name, opts, extra, reason] of [
+for (const [name, opts, extra, reason, vars, unsupported] of [
   ['the node-agent is in the cluster', {}, { clusterDns: dns(true) }, 'node-agent'],
   ['the Docker of the node, not of the pod', { name: 'node-1' }, {}, 'node-agent-not-found'],
-  ['no Docker socket (Kubernetes mode)', {}, { dockerSocket: () => '' }, 'node-agent-not-found'],
+  ['Docker over TCP', {}, { dockerSocket: () => '' }, 'node-agent-not-found', { DOCKER_HOST: 'tcp://localhost:2376' }],
+  ['no Docker socket (Kubernetes mode)', {}, { dockerSocket: () => '' }, 'node-agent-not-found', {}, 'arc-kubernetes-no-agent'],
 ]) {
   test(`ARC pod, ${name}: no sensor is started`, async () => {
-    const env = podEnv();
+    const env = podEnv(vars);
     const api = dind(env, opts);
-    await runMain(deps(env, api, extra));
+    const fetchImpl = h.fakeFetch();
+    await runMain(deps(env, api, { ...extra, fetchImpl }));
     const out = h.readKv(env.GITHUB_OUTPUT);
     assert.deepEqual([out.status, out.reason], ['skipped', reason]);
     assert.equal(api.calls.some((c) => c.method === 'POST'), false);
+    assert.equal(fetchImpl.posts()[0].body.entries[0].unit.attributes?.unsupported, unsupported);
   });
 }
 

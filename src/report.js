@@ -26,11 +26,14 @@ function actionBlock(action) {
 }
 
 // reason: starting | skipped-unsupported | skipped-disabled
-function launchEntry({ reason, unitId, launchedAt, action, ci }) {
+// unsupported: why, for skipped-unsupported, when ARMO can tell the user what to do (arc-kubernetes-no-agent).
+function launchEntry({ reason, unsupported, unitId, launchedAt, action, ci }) {
+  const unit = { kind: 'host-job', id: unitId };
+  if (unsupported) unit.attributes = { unsupported };
   return {
     type: 'launch',
     reason,
-    unit: { kind: 'host-job', id: unitId },
+    unit,
     launchedAt,
     action: actionBlock(action),
     ci,

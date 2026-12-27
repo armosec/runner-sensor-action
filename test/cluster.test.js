@@ -47,9 +47,10 @@ test('a DNS server that never answers: the lookup ends in a few seconds', async 
   silent.close();
 });
 
-for (const [name, clusterDns, reason, summary] of [
-  ['with the node-agent', withAgent, 'node-agent', /started no second sensor/],
-  ['without the node-agent', fails('ENOTFOUND'), 'node-agent-not-found', /Install the ARMO Helm chart/],
+for (const [name, clusterDns, reason, summary, attributes] of [
+  ['with the node-agent', withAgent, 'node-agent', /started no second sensor/, undefined],
+  ['without the node-agent', fails('ENOTFOUND'), 'node-agent-not-found', /Install the ARMO Helm chart/, { unsupported: 'arc-kubernetes-no-agent' }],
+  ['without a clear answer', fails('ETIMEOUT'), 'node-agent-unknown', /could not check/, undefined],
 ]) {
   test(`a runner pod ${name}: no sensor, reason ${reason}`, async () => {
     const env = jobEnv({ RUNNER_ENVIRONMENT: 'self-hosted', KUBERNETES_SERVICE_HOST: '192.0.2.1' });
@@ -62,6 +63,7 @@ for (const [name, clusterDns, reason, summary] of [
     assert.match(fs.readFileSync(env.GITHUB_STEP_SUMMARY, 'utf8'), summary);
     assert.equal(f.posts().length, 1);
     assert.equal(f.posts()[0].body.entries[0].reason, 'skipped-unsupported');
+    assert.deepEqual(f.posts()[0].body.entries[0].unit.attributes, attributes);
     assert.equal(exec.calls.length, 0);
   });
 }

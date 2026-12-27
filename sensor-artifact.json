@@ -1,14 +1,14 @@
 {
-  "comment": "The sensor package that this action release runs: runner package v0.0.685 from the public package host. Set by scripts/update-sensor-pin.js, which checked both packages.",
+  "comment": "The sensor package that this action release runs: runner package v0.0.691 from the public package host. Set by scripts/update-sensor-pin.js, which checked both packages.",
   "binary": {
     "x64": {
-      "url": "https://package-distribution.armosec.io/host-agent/runner/v0.0.685/host-agent-runner_0.0.685_linux_amd64.tar.gz",
-      "sha256": "0d7a789a52c98d453073fbf5ccad53d005b0d6346336a706b75bb430e21749f3",
+      "url": "https://package-distribution.armosec.io/host-agent/runner/v0.0.691/host-agent-runner_0.0.691_linux_amd64.tar.gz",
+      "sha256": "4260c1a1fa94fb5d0186ac74749d2c47c3237c63474776a7b34f66bf7be0f58e",
       "format": "gz"
     },
     "arm64": {
-      "url": "https://package-distribution.armosec.io/host-agent/runner/v0.0.685/host-agent-runner_0.0.685_linux_arm64.tar.gz",
-      "sha256": "3ee0e4da687237a4e591583d5b91e123e866bae3fe25e4e0da4bc76c45961593",
+      "url": "https://package-distribution.armosec.io/host-agent/runner/v0.0.691/host-agent-runner_0.0.691_linux_arm64.tar.gz",
+      "sha256": "2752aa489e46a60ca09432fd4ee6c9ba82a1acf1179bad90e01295989911ecea",
       "format": "gz"
     }
   }

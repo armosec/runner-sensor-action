@@ -142,7 +142,7 @@ async function runMain(deps) {
   }
 
   // 2. The runner: start, or skip with a reason.
-  let skip; // { reason, detail }
+  let skip; // { reason, detail, outcome?, summary?, unsupported? }
   const socket = d.dockerSocket();
   const jobInContainer = d.inContainer();
   const onKubernetes = cluster.isKubernetesRunner(env, (d.facts && d.facts.platform) || process.platform);
@@ -159,9 +159,12 @@ async function runMain(deps) {
     // The node-agent already reports this pod: a second sensor would report everything twice.
     const found = await cluster.findNodeAgent(d.clusterDns);
     const c = cluster.describe(found, podDaemon);
-    if (found === true || !podDaemon || !allowSelfHosted) skip = { reason: 'skipped-unsupported', detail: c.detail, outcome: c.reason, summary: c.summary };
+    if (found === true || !podDaemon || !allowSelfHosted) {
+      skip = { reason: 'skipped-unsupported', detail: c.detail, outcome: c.reason, summary: c.summary };
+      // No Docker in the pod: only the node-agent can protect this job, with any input. A pod with Docker is not in Kubernetes mode.
+      if (found === false && !socket && !env.DOCKER_HOST) skip.unsupported = 'arc-kubernetes-no-agent';
     // allow-self-hosted asks for the sensor: a gap is worse than a second incident.
-    else if (found === undefined) gh.notice('ARMO: the step could not check if the ARMO node-agent is installed in the cluster, so it starts the sensor in this pod. If the node-agent is installed, an attack can show two incidents. In that case, remove allow-self-hosted.');
+    } else if (found === undefined) gh.notice('ARMO: the step could not check if the ARMO node-agent is installed in the cluster, so it starts the sensor in this pod. If the node-agent is installed, an attack can show two incidents. In that case, remove allow-self-hosted.');
   } else {
     const det = identity.detectRunner(env, d.facts, allowSelfHosted);
     if (!det.supported) {
@@ -204,7 +207,7 @@ async function runMain(deps) {
       stepStartedAt,
       node: ctx.nodeName(),
       now: ctx.nowIso(),
-      entry: report.launchEntry({ reason: skip ? skip.reason : 'starting', unitId, launchedAt: stepStartedAt, action, ci }),
+      entry: report.launchEntry({ reason: skip ? skip.reason : 'starting', unsupported: skip && skip.unsupported, unitId, launchedAt: stepStartedAt, action, ci }),
     });
     const res = await report.send({ receiverUrl, customerGuid, accessKey, message: msg, fetchImpl: d.fetchImpl, timeLimitMs: Math.min(report.TOTAL_TIME_LIMIT_MS, left()) });
     if (res.ok) {

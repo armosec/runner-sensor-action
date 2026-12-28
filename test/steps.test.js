@@ -271,13 +271,17 @@ for (const [name, extra, refuses] of [
   });
 }
 
-test('self-hosted machine with the ARMO host agent: nothing starts, and the post step leaves it alone', async () => {
+test('self-hosted machine with the ARMO host agent: nothing starts, and the post step leaves it alone', async (t) => {
   const env = Object.assign(pkgEnv(), { RUNNER_ENVIRONMENT: 'self-hosted', 'INPUT_ALLOW-SELF-HOSTED': 'true' });
   const api = fakeEngine({ 'GET /containers/jobctr': selfInspect(env), 'GET /info': json(200, { Name: 'vm-1', OperatingSystem: 'Ubuntu 24.04' }) }, () => 6);
+  const lines = [];
+  t.mock.method(process.stdout, 'write', (s) => { lines.push(String(s)); return true; });
   const r = await runMain(deps(env, fakeFetch([200]), { api, inContainer: () => true, hostname: () => 'jobctr' }));
+  t.mock.restoreAll();
   assert.ok(fs.readFileSync(path.join(workDir(env), 'start.sh'), 'utf8').includes('host-agent.service'));
   assert.equal(r.reason, 'unknown');
   assert.equal(readKv(env.GITHUB_OUTPUT).status, 'not-protected');
+  assert.match(lines.join(''), /::warning[^\n]*the ARMO host agent is already installed on this machine/);
   const p = await runPost({ env: postEnv(env), fetchImpl: fakeFetch([200]), api, dockerSocket: () => '/s', hostname: () => 'jobctr' });
   assert.equal(p.sent, true);
   assert.equal(api.calls.filter((c) => c.path.endsWith('/start')).length, 1, 'the post step starts nothing on the machine');

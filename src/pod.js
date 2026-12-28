@@ -135,11 +135,12 @@ function superviseLines({ agent = AGENT, runDir = host.RUN_DIR, keyDir = host.KE
 // runs through the image's own loader, so the sensor's container needs no
 // files: its image is empty.
 // PID 1 must be the dind container's own. In a pod with hostPID it is the node's,
-// and with shareProcessNamespace the pod's pause container: exit 6, nothing runs.
+// and with shareProcessNamespace the pod's pause container: exit 7, nothing runs.
+// (5 and 6 are host.startScript's own refusals.)
 const ENTER = [
   'l=$1; shift',
   `b() { "$l" --library-path ${host.HOST_ROOT}/lib:${host.HOST_ROOT}/usr/lib ${host.HOST_ROOT}/bin/busybox "$@"; }`,
-  `if [ "$(b stat -c %d:%i /proc/1/root/)" != "$(b stat -c %d:%i ${host.HOST_ROOT}/)" ]; then echo "PID 1 is not in the dind container (hostPID or shareProcessNamespace)" >&2; exit 6; fi`,
+  `if [ "$(b stat -c %d:%i /proc/1/root/)" != "$(b stat -c %d:%i ${host.HOST_ROOT}/)" ]; then echo "PID 1 is not in the dind container (hostPID or shareProcessNamespace)" >&2; exit 7; fi`,
   // exec: the signals of the Docker API reach the script itself.
   `exec "$l" --library-path ${host.HOST_ROOT}/lib:${host.HOST_ROOT}/usr/lib ${host.HOST_ROOT}/bin/busybox nsenter -t 1 -m -u -i -n -- /bin/sh "$@"`,
 ].join('\n');

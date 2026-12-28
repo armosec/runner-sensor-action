@@ -192,7 +192,10 @@ Without the node-agent and with `allow-self-hosted: true`, the step starts the s
    (a kubelet in the host's PID namespace) it installs nothing, and the job is `not-protected`.
 2. The step imports an empty image and creates one privileged container, `armo-sensor`. It enters the
    dind container with that container's own busybox. No image is downloaded. If PID 1 is not the dind
-   container's own (a pod with `hostPID` or `shareProcessNamespace`), it stops and runs nothing.
+   container's own (a pod with `hostPID` or `shareProcessNamespace`), it stops and runs nothing. The
+   job is `not-protected`, and the message names these two pod settings. A pod with `hostPID` normally
+   does not get here: Docker does not report itself as `(containerized)` there, so the step skips with
+   the node-agent result above.
 3. `podScript` makes the same checks as the host start script (`installLines`), then supervises the
    sensor, because the pod has no systemd: it restarts it after a failure, copies the state files, and
    at the job end sends SIGUSR1, waits up to 5 s and deletes the key.

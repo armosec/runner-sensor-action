@@ -221,6 +221,7 @@ test('ARC dind pod, container: job: the work folder is the daemon\'s path', asyn
 for (const [name, opts, extra, reason, vars, unsupported] of [
   ['the node-agent is in the cluster', {}, { clusterDns: dns(true) }, 'node-agent'],
   ['the Docker of the node, not of the pod', { name: 'node-1' }, {}, 'node-agent-not-found'],
+  ['Docker in the pod, without allow-self-hosted', {}, {}, 'node-agent-not-found', { 'INPUT_ALLOW-SELF-HOSTED': '' }],
   ['Docker over TCP', {}, { dockerSocket: () => '' }, 'node-agent-not-found', { DOCKER_HOST: 'tcp://localhost:2376' }],
   ['no Docker socket (Kubernetes mode)', {}, { dockerSocket: () => '' }, 'node-agent-not-found', {}, 'arc-kubernetes-no-agent'],
 ]) {

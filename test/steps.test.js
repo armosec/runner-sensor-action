@@ -9,7 +9,7 @@ const { runMain, startTimeout } = require('../src/main');
 const { runPost } = require('../src/post');
 const { jobEnv, readKv, postEnv, fakeFetch, json, makePackage, hostWrites, fakeExec, fakeEngine, selfInspect } = require('./helpers');
 
-const workDir = (env) => path.join(env.RUNNER_TEMP, 'armo-sensor');
+const workDir = (env) => path.join(env.RUNNER_TEMP, `armo-sensor-${vm.randomHex}`);
 
 // A plain job whose sudo plays the host: start.sh "starts" the unit.
 function plainHost(env, host) {
@@ -59,8 +59,10 @@ test('plain job: launch, package, sudo start, ready; post: job end, report runni
   const write = process.stdout.write;
   process.stdout.write = (chunk) => { out.push(String(chunk)); return true; };
   let p;
+  let end;
+  const endExec = fakeExec({ onScript: (file, script) => { end = script; return exec('sudo', ['-n', '/bin/sh', file]).status === 0; } });
   try {
-    p = await runPost({ env: postEnv(env), fetchImpl: f, exec });
+    p = await runPost({ env: postEnv(env), fetchImpl: f, exec: endExec });
   } finally {
     process.stdout.write = write;
   }
@@ -72,7 +74,6 @@ test('plain job: launch, package, sudo start, ready; post: job end, report runni
   assert.match(log, /job end report sent \(the sensor ran until the job end\)/);
   assert.ok(!log.includes('sensor running'));
   assert.ok(exec.calls.some((c) => String(c.args[2]).endsWith('end.sh')));
-  const end = fs.readFileSync(path.join(workDir(env), 'end.sh'), 'utf8');
   // The job end is a stop request; the unit turns it into SIGUSR1 (KillSignal).
   assert.match(end, /systemctl stop --no-block armo-sensor 2>/);
   const rep = f.posts()[1].body.entries[0];
@@ -205,18 +206,22 @@ test('sensor stopped before the job end: exited with its status', async () => {
 test('container: job: the launcher starts the unit from the job image', async () => {
   const env = pkgEnv();
   const f = fakeFetch([200]);
+  let end;
   const api = fakeEngine({ 'GET /containers/jobctr': selfInspect(env, 'node:22-alpine') }, (body) => {
     if (String(body.Cmd.at(-1)).endsWith('start.sh')) hostWrites(workDir(env));
-    if (String(body.Cmd.at(-1)).endsWith('end.sh')) fs.writeFileSync(path.join(workDir(env), 'end.result'), 'exited 3\n');
+    if (String(body.Cmd.at(-1)).endsWith('end.sh')) {
+      end = fs.readFileSync(path.join(workDir(env), 'end.sh'), 'utf8');
+      fs.writeFileSync(path.join(workDir(env), 'end.result'), 'exited 3\n');
+    }
     return true;
   });
   const r = await runMain(deps(env, f, { api, inContainer: () => true, hostname: () => 'jobctr' }));
   assert.equal(r.ready, true);
   const create = api.calls.find((c) => c.path.startsWith('/containers/create'));
   assert.equal(create.opts.json.Image, 'node:22-alpine');
-  assert.deepEqual(create.opts.json.Cmd.slice(-1), ['/home/runner/work/_temp/armo-sensor/start.sh']);
+  assert.deepEqual(create.opts.json.Cmd.slice(-1), ['/home/runner/work/_temp/armo-sensor-0123456789abcdef/start.sh']);
   const start = fs.readFileSync(path.join(workDir(env), 'start.sh'), 'utf8');
-  assert.match(start, /D='\/home\/runner\/work\/_temp\/armo-sensor'/);
+  assert.match(start, /D='\/home\/runner\/work\/_temp\/armo-sensor-0123456789abcdef'/);
   assert.equal(readKv(env.GITHUB_STATE).delivery, 'launcher');
 
   // The post step asks Docker for the host path again (the runner rewrites
@@ -225,8 +230,8 @@ test('container: job: the launcher starts the unit from the job image', async ()
   const p = await runPost({ env: postEnv(env), fetchImpl: f, api, hostname: () => 'jobctr' });
   assert.equal(p.sent, true);
   const endLaunch = api.calls.filter((c) => c.path.startsWith('/containers/create')).find((c) => String(c.opts.json.Cmd.at(-1)).endsWith('end.sh'));
-  assert.equal(endLaunch.opts.json.Cmd.at(-1), '/home/runner/work/_temp/armo-sensor/end.sh');
-  assert.match(fs.readFileSync(path.join(workDir(env), 'end.sh'), 'utf8'), /D='\/home\/runner\/work\/_temp\/armo-sensor'/);
+  assert.equal(endLaunch.opts.json.Cmd.at(-1), '/home/runner/work/_temp/armo-sensor-0123456789abcdef/end.sh');
+  assert.match(end, /D='\/home\/runner\/work\/_temp\/armo-sensor-0123456789abcdef'/);
 });
 
 test('container: job, the Docker socket does not answer: not monitored, docker-missing', async () => {
@@ -285,6 +290,68 @@ test('self-hosted machine with the ARMO host agent: nothing starts, and the post
   const p = await runPost({ env: postEnv(env), fetchImpl: fakeFetch([200]), api, dockerSocket: () => '/s', hostname: () => 'jobctr' });
   assert.equal(p.sent, true);
   assert.equal(api.calls.filter((c) => c.path.endsWith('/start')).length, 1, 'the post step starts nothing on the machine');
+});
+
+test('a job on a machine where another job uses the sensor: not protected, and the post step leaves that sensor alone', async (t) => {
+  const env = Object.assign(pkgEnv(), { RUNNER_ENVIRONMENT: 'self-hosted', 'INPUT_ALLOW-SELF-HOSTED': 'true' });
+  const f = fakeFetch([200]);
+  const exec = fakeExec({ onScript: () => 8 });
+  const lines = [];
+  t.mock.method(process.stdout, 'write', (s) => { lines.push(String(s)); return true; });
+  const r = await runMain(deps(env, f, { exec, dockerSocket: () => '' }));
+  const p = await runPost({ env: postEnv(env), fetchImpl: f, exec });
+  t.mock.restoreAll();
+  assert.equal(r.started, false);
+  assert.equal(readKv(env.GITHUB_OUTPUT).status, 'not-protected');
+  assert.match(lines.join(''), /::warning[^\n]*another job/);
+  assert.equal(exec.calls.filter((c) => c.args[1] === '/bin/sh').length, 1, 'the post step runs no end script');
+  assert.equal(p.sensor.state, 'never-started');
+  assert.equal(f.posts()[1].body.entries[0].sensor.state, 'never-started');
+});
+
+test('each job has its own work folder: a folder that belongs to root from the job before does not matter', async () => {
+  const env = pkgEnv();
+  const seen = [];
+  for (let i = 0; i < 2; i++) {
+    const exec = fakeExec({ onScript: (p) => { seen.push(path.dirname(p)); hostWrites(path.dirname(p)); } });
+    const r = await runMain(deps(env, fakeFetch([200]), { exec, randomHex: undefined }));
+    assert.equal(r.ready, true);
+  }
+  assert.equal(new Set(seen).size, 2);
+  for (const d of seen) assert.match(path.basename(d), /^armo-sensor-[0-9a-f]{16}$/);
+});
+
+test('post: the work folder is removed, also when the sensor did not start', async () => {
+  for (const start of [true, false]) {
+    const env = pkgEnv();
+    const exec = plainHost(env, { start });
+    await runMain(deps(env, fakeFetch([200]), { exec }));
+    assert.ok(fs.existsSync(workDir(env)));
+    await runPost({ env: postEnv(env), fetchImpl: fakeFetch([200]), exec });
+    assert.deepEqual(fs.readdirSync(env.RUNNER_TEMP), []);
+  }
+});
+
+test('post: only a folder of the step is removed', async () => {
+  const env = pkgEnv();
+  const exec = plainHost(env);
+  await runMain(deps(env, fakeFetch([200]), { exec }));
+  const other = path.join(env.RUNNER_TEMP, 'other');
+  fs.mkdirSync(other);
+  await runPost({ env: Object.assign(postEnv(env), { 'STATE_work-dir': other }), fetchImpl: fakeFetch([200]), exec: fakeExec() });
+  assert.ok(fs.existsSync(other));
+});
+
+test('post: a job that deleted the temp folder still gets its job end: sensor stopped, reported as running', async () => {
+  const env = pkgEnv();
+  const f = fakeFetch([200]);
+  const exec = plainHost(env, { final: 'ActiveState=active\nSubState=running\nNRestarts=0\nExecMainStatus=0\n' });
+  await runMain(deps(env, f, { exec }));
+  fs.rmSync(env.RUNNER_TEMP, { recursive: true });
+  const p = await runPost({ env: postEnv(env), fetchImpl: f, exec });
+  assert.ok(exec.calls.some((c) => String(c.args[2]).endsWith('end.sh')));
+  assert.equal(p.sent, true);
+  assert.equal(f.posts()[1].body.entries[0].sensor.state, 'running');
 });
 
 test('container without the Docker socket (ubuntu-slim shape): skipped-unsupported', async () => {

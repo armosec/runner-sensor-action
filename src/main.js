@@ -67,8 +67,11 @@ function missingSignals(status) {
   return keys.filter((k) => k in s && s[k] !== 'ok');
 }
 
-function workDirOf(env) {
-  return path.join(env.RUNNER_TEMP || os.tmpdir(), 'armo-sensor');
+// A new folder for each job: on a machine that stays, the folder of an earlier
+// `container:` job belongs to root, and a plain job could not write there.
+// The name ends with the random part of the unit ID.
+function workDirOf(env, unitId) {
+  return path.join(env.RUNNER_TEMP || os.tmpdir(), `armo-sensor-${unitId.split(':').pop()}`);
 }
 
 // deps lets the tests replace the outside world.
@@ -111,7 +114,7 @@ async function runMain(deps) {
   const ci = identity.readCiIdentity(env, gh.getInput('check-run-id', env));
   const unitId = identity.makeUnitId(ci, d.randomHex);
   const action = ctx.actionInfo(env);
-  const workDir = workDirOf(env);
+  const workDir = workDirOf(env, unitId);
 
   gh.saveState('unit-id', unitId, env);
   gh.saveState('step-started-at', stepStartedAt, env);
@@ -354,7 +357,8 @@ async function runMain(deps) {
   if (!started.ok) {
     // start.sh: exit 3 = a package file failed its check; 4 = the work folder moved;
     // 5 = the host is a Kubernetes node; 6 = the ARMO host agent is installed there;
-    // 7 = the runner pod has hostPID or shareProcessNamespace (src/pod.js).
+    // 7 = the runner pod has hostPID or shareProcessNamespace (src/pod.js);
+    // 8 = the sensor of another job runs on this machine.
     if (started.code === 5) {
       gh.saveState('delivery', '', env); // nothing to stop: the post step leaves the node alone
       return fail('unknown', 'the Docker socket of this job belongs to a Kubernetes node, and the sensor must not run on the node. Install the ARMO node-agent in the cluster to monitor its runners');
@@ -366,6 +370,10 @@ async function runMain(deps) {
     if (started.code === 7) {
       gh.saveState('delivery', '', env); // nothing was started: the post step has nothing to stop
       return fail('unknown', 'the runner pod uses hostPID or shareProcessNamespace, and the sensor cannot run in such a pod. Remove these settings from the pod template of the runner scale set, or install the ARMO node-agent in the cluster');
+    }
+    if (started.code === 8) {
+      gh.saveState('delivery', '', env); // the sensor belongs to the other job: the post step leaves it alone
+      return fail('unknown', 'another job runs on this machine now, and the sensor monitors that job. One machine can monitor one job at a time');
     }
     let reason = runner.kind === 'sudo' ? 'unknown' : 'docker-missing';
     if (started.code === 3) reason = 'binary-download-failed';

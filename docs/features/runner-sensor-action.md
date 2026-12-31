@@ -77,8 +77,29 @@ launcher runs the host script through a small wrapper that never passes on exit 
 so those two codes always mean "the launcher could not run", and the fallback never runs a
 script twice.
 
-The work folder is `RUNNER_TEMP/armo-sensor`. In a `container:` job the action finds its host
-path from the Docker API (`inspectSelf`: the job container's mounts).
+The work folder is `RUNNER_TEMP/armo-sensor-<random part of the unit ID>`, a new one for each job
+(`workDirOf`): a `container:` job leaves a folder that belongs to root, and a plain job of the same
+runner could not write in it. The post step removes the folder. The start script removes folders that
+a killed job left (`OLD_FOLDERS`). When a job step deleted the temp folder, the post step makes the
+work folder again, so the end script still stops the sensor and deletes the key. In a `container:` job
+the action finds the host path of the folder from the Docker API (`inspectSelf`: the job container's mounts).
+
+## A machine that stays: one sensor, one job
+
+A machine has one sensor, and it belongs to one job. Before anything else, the start script claims the
+machine (`claimLines`): it writes the job's work folder and the `Runner.Worker` processes that run at that
+moment (process number and start time) into `/run/armo/runner-sensor/owner`.
+
+| The owner file names | The start script |
+|---|---|
+| Nobody | Claims the machine and starts the sensor |
+| A job of another runner, and one of these processes still runs | Exit 8, nothing is changed. The job is `not-protected`, and the message says that another job runs. The first job keeps its sensor |
+| A job of another runner, and none of these processes runs, or only as a zombie (the runner was killed) | Stops the old sensor and starts a new one |
+| The same temp folder: an earlier job of this runner, or this job | Stops the old sensor and starts a new one |
+
+The end script stops only the sensor that its own job owns, then removes the owner file. The start and the end
+run under one lock (`flock`), so a start waits for the last flush of a job that ends. The launcher container
+has a name per runner, because several runners can use the same Docker.
 
 ## The package
 
@@ -149,6 +170,7 @@ discovery of `api-url`. `api-url` must be an ARMO API host (`apiHostAllowed`:
 | `enabled: false` | `skipped-disabled` |
 | No package pinned, a bad checksum, a broken package | `never-started`, `binary-download-failed` |
 | Plain job without `sudo -n` | `never-started`, `unknown` (the message format has no code for it; the warning says that passwordless sudo is missing) |
+| Self-hosted machine where another job uses the sensor | `never-started`, `unknown`. The message says that another job runs. Nothing is changed |
 | Self-hosted runner on a machine with the ARMO host agent installed (`host-agent.service`) | `never-started`, `unknown`. Nothing is installed: the sensor uses the same paths as the host agent |
 | `container:` job: the Docker socket does not answer, or the launcher fails | `never-started`, `docker-missing`, with the launcher error |
 
@@ -217,6 +239,13 @@ A pod whose work folder is not at the same path in both containers is not monito
   distroless job container. The step cannot run there; `continue-on-error` keeps the job green.
 - In a `container:` job the runner rewrites host paths in the saved step state into container
   paths, so the post step asks the Docker API for the host path again (`inspectSelf`).
+- On a machine with several runners, a job that runs next to a monitored one is not monitored itself, but the
+  sensor sees the whole machine: an incident from its steps can name the monitored job.
+- All jobs of such a machine need a version of the action with the claim. An older version still stops the sensor
+  of another job.
+- After a killed runner, the sensor and the key stay until a later job replaces them, or a reboot. The owner file
+  lists the processes of all runners, so a job of another runner that was already there at the claim must end
+  first. Until then, new jobs of the other runners are `not-protected`.
 - Job code with sudo, or with a Docker socket (a `container:` job or a dind pod), is root on the host or in the pod. It
   can read the key and stop the sensor. Use the limited agent key.
 
@@ -227,4 +256,4 @@ links refused), the host scripts and the launcher body, the mirror reading, and 
 post steps for: plain job, `container:` job, no socket, launcher failure, no sudo, host start
 failure, no package, bad checksum, input checks, bad credential, no network, unsupported runner,
 a Kubernetes runner pod with and without the node-agent, the sensor in a dind pod (`test/pod.test.js`), disabled, start-up deadline, a restart, a sensor that stops, an agent that does not exit after
-the job-end signal.
+the job-end signal, a machine that another job uses, and a job that deleted the temp folder.

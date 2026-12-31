@@ -69,8 +69,10 @@ node, so if it is installed in the cluster the step starts no second sensor (`st
 - `containerMode: kubernetes`: the step cannot start a sensor, because the job runs in a pod with no
   privileges. Install the node-agent. `reason` is `node-agent-not-found` or `node-agent-unknown`.
 
-On a machine that stays after the job, run one job at a time: a second job on the same machine stops
-the sensor of the first one. On a machine that already has the ARMO host agent, the sensor does not start.
+On a machine that stays after the job, run one job at a time. While the sensor monitors one job, the step
+starts no second sensor: a second job on the same machine is not monitored (`status` `not-protected`), and an
+incident from its steps can name the first job. If a runner is killed, the sensor and its key stay on the machine
+until a later job with this step replaces them, or a reboot. Jobs that ran at the moment of the kill must end first. On a machine that already has the ARMO host agent, the sensor does not start.
 When the action cannot start the sensor, the job shows "not monitored" with the reason.
 
 GitHub runs no JavaScript action in two kinds of `container:` jobs, so this step cannot run there:

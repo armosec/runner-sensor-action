@@ -137,13 +137,13 @@ function fakeEngine(routes, onLaunch) {
   const table = Object.assign({
     'GET /containers/': json(404, { message: 'no such container' }),
     'POST /containers/create': json(201, { Id: 'launch123' }),
-    'POST /containers/armo-sensor-launch/start': { status: 204, body: Buffer.alloc(0) },
-    'POST /containers/armo-sensor-launch/wait': (p, opts, all) => {
+    'POST /containers/armo-sensor-launch': (p, opts, all) => {
+      if (p.endsWith('/start')) return { status: 204, body: Buffer.alloc(0) };
       const create = all.filter((c) => c.path.startsWith('/containers/create')).at(-1);
       const ok = onLaunch ? onLaunch(create.opts.json) : true;
       return json(200, { StatusCode: typeof ok === 'number' ? ok : ok === false ? 1 : 0 });
     },
-    'GET /containers/armo-sensor-launch/logs': { status: 200, body: Buffer.from('nsenter: failed') },
+    'GET /containers/armo-sensor-launch': { status: 200, body: Buffer.from('nsenter: failed') },
     'DELETE /containers/': { status: 204, body: Buffer.alloc(0) },
   }, routes || {});
   const keys = Object.keys(table).sort((a, b) => b.length - a.length);

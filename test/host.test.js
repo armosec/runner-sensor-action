@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { spawnSync } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 const host = require('../src/host');
 const { fakeEngine, hostWrites, json } = require('./helpers');
 
@@ -302,6 +302,21 @@ test('launcherRunner: discard removes an early-created launcher', async () => {
   assert.ok(api.calls.at(-1).method === 'DELETE' && api.calls.at(-1).path.startsWith('/containers/armo-sensor-launch'));
 });
 
+test('launcherRunner: one name per runner: it removes its own leftover, never the launcher of another runner', async () => {
+  const nameOf = async (hostDir) => {
+    const api = fakeEngine();
+    const r = host.launcherRunner(api, { image: 'i', hostDir, workDir: '/w/_temp/armo-sensor-a', arch: 'x64' });
+    await r.runScript('/w/_temp/armo-sensor-a/start.sh', 5000);
+    const names = new Set(api.calls.map((c) => c.path.match(/armo-sensor-launch[a-z0-9-]*/)[0]));
+    assert.equal(names.size, 1);
+    return [...names][0];
+  };
+  const first = await nameOf('/r1/_temp/armo-sensor-a');
+  assert.match(first, /^armo-sensor-launch-[0-9a-f]{12}$/);
+  assert.equal(await nameOf('/r1/_temp/armo-sensor-b'), first);
+  assert.notEqual(await nameOf('/r2/_temp/armo-sensor-c'), first);
+});
+
 test('startScript: no shell arithmetic after the units start; readStartTimes computes the parts', () => {
   const s = host.startScript('/w');
   assert.ok(!s.slice(s.indexOf('systemd-run')).includes('$(('));
@@ -419,4 +434,114 @@ test('startScript on a machine with the ARMO host agent: exit 6 before anything 
   }
   assert.ok(host.startScript('/w', '', { refuseHostAgent: true }).startsWith(host.refuseHostAgentLines()[0]));
   assert.doesNotMatch(host.startScript('/w'), /host-agent\.service/);
+});
+
+// Runs the claim of the start script on a fake /proc. workers: { pid: start time }.
+function claim(runDir, workDir, workers, state = 'S') {
+  const proc = fs.mkdtempSync(path.join(os.tmpdir(), 'proc-'));
+  for (const [pid, start] of Object.entries(Object.assign({ 1: undefined }, workers))) {
+    fs.mkdirSync(path.join(proc, pid));
+    const comm = start === undefined ? 'systemd' : 'Runner.Worker';
+    fs.writeFileSync(path.join(proc, pid, 'comm'), `${comm}\n`);
+    fs.writeFileSync(path.join(proc, pid, 'stat'), `${pid} (${comm}) ${state} ${'0 '.repeat(18)}${start || 1} 0 0\n`);
+  }
+  const r = spawnSync('/bin/sh', ['-c', `set -e\n${host.claimLines(workDir, { proc, runDir }).join('\n')}\nexit 0`], { encoding: 'utf8' });
+  const owner = path.join(runDir, 'owner');
+  return { status: r.status, stderr: r.stderr, owner: fs.existsSync(owner) ? fs.readFileSync(owner, 'utf8').split('\n')[0] : undefined };
+}
+
+test('claim: a second job does not take the sensor of a job that still runs (exit 8)', () => {
+  const run = path.join(tmp(), 'run');
+  assert.deepEqual(claim(run, '/r1/_temp/armo-sensor-a', { 100: 5000 }), { status: 0, stderr: '', owner: '/r1/_temp/armo-sensor-a' });
+  const second = claim(run, '/r2/_temp/armo-sensor-b', { 100: 5000, 200: 6000 });
+  assert.equal(second.status, 8);
+  assert.match(second.stderr, /another job/);
+  assert.equal(second.owner, '/r1/_temp/armo-sensor-a');
+});
+
+test('claim: the sensor of a killed runner is taken, also when its process number is used again', () => {
+  for (const workers of [{ 200: 6000 }, { 100: 9000, 200: 6000 }]) {
+    const run = path.join(tmp(), 'run');
+    claim(run, '/r1/_temp/armo-sensor-a', { 100: 5000 });
+    assert.deepEqual(claim(run, '/r2/_temp/armo-sensor-b', workers), { status: 0, stderr: '', owner: '/r2/_temp/armo-sensor-b' });
+  }
+});
+
+test('claim: a dead runner process that nobody reaped (a zombie) does not count as running', () => {
+  const run = path.join(tmp(), 'run');
+  claim(run, '/r1/_temp/armo-sensor-a', { 100: 5000 });
+  assert.equal(claim(run, '/r2/_temp/armo-sensor-b', { 100: 5000 }, 'Z').owner, '/r2/_temp/armo-sensor-b');
+});
+
+test('claim: it waits for a start or a job end that holds the lock', { skip: process.platform !== 'linux' && 'needs flock' }, async () => {
+  const run = path.join(tmp(), 'run');
+  fs.mkdirSync(run);
+  const holder = spawn('flock', [path.join(run, 'lock'), 'sh', '-c', 'echo held; sleep 1; echo end >> "$0"', path.join(run, 'log')]);
+  await new Promise((resolve) => holder.stdout.once('data', resolve));
+  assert.equal(claim(run, '/r1/_temp/armo-sensor-a', { 100: 5000 }).status, 0);
+  assert.equal(fs.readFileSync(path.join(run, 'log'), 'utf8'), 'end\n');
+});
+
+test('claim: the same runner always takes its own earlier sensor (it runs one job at a time)', () => {
+  const run = path.join(tmp(), 'run');
+  claim(run, '/r1/_temp/armo-sensor-a', { 100: 5000, 200: 6000 });
+  assert.equal(claim(run, '/r1/_temp/armo-sensor-c', { 200: 6000, 300: 7000 }).owner, '/r1/_temp/armo-sensor-c');
+});
+
+test('startScript claims the machine before it stops an old sensor or installs a file', () => {
+  const s = host.startScript('/w', '', { refuseHostAgent: true });
+  const at = s.indexOf(host.claimLines('/w').join('\n'));
+  assert.ok(at > s.indexOf('host-agent.service'), s);
+  assert.ok(at < s.indexOf('systemctl stop') && at < s.indexOf('mktemp -d /usr/sbin'), s);
+});
+
+test('startScript removes the work folders that earlier jobs left as root, and only those', () => {
+  const temp = fs.realpathSync(tmp());
+  const outside = tmp();
+  fs.writeFileSync(path.join(outside, 'keep'), '');
+  for (const d of ['armo-sensor', 'armo-sensor-old/pkg', 'armo-sensor-new', 'other']) fs.mkdirSync(path.join(temp, d), { recursive: true });
+  fs.symlinkSync(outside, path.join(temp, 'armo-sensor-link'));
+  const d = path.join(temp, 'armo-sensor-new');
+  const r = spawnSync('/bin/sh', ['-c', `set -e\nD=${host.shq(d)}\n${host.OLD_FOLDERS}\npwd -P`], { cwd: d, encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout.trim(), d);
+  assert.deepEqual(fs.readdirSync(temp).sort(), ['armo-sensor-new', 'other']);
+  assert.ok(fs.existsSync(path.join(outside, 'keep')));
+  assert.ok(host.startScript(d).includes(host.OLD_FOLDERS));
+});
+
+test('startScript: a temp folder that the job swaps for a link does not lead root to another folder', () => {
+  const root = fs.realpathSync(tmp());
+  for (const d of ['_temp/armo-sensor-new', '_temp/armo-sensor-old', 'other/armo-sensor-live']) fs.mkdirSync(path.join(root, d), { recursive: true });
+  const d = path.join(root, '_temp/armo-sensor-new');
+  const r = spawnSync('/bin/sh', ['-c', `D=${host.shq(d)}\ncd -P -- "$D"\nmv ${root}/_temp ${root}/moved\nln -s ${root}/other ${root}/_temp\n${host.OLD_FOLDERS}`], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(fs.readdirSync(path.join(root, 'other')), ['armo-sensor-live']);
+  assert.deepEqual(fs.readdirSync(path.join(root, 'moved')), ['armo-sensor-new']);
+});
+
+// Runs the end script with a stub systemctl. Returns its calls and what stays.
+function endOn(workDir, owner) {
+  const root = fs.realpathSync(tmp());
+  const [runDir, keyDir, bin] = ['run', 'key', 'bin'].map((n) => path.join(root, n));
+  for (const x of [runDir, keyDir, bin]) fs.mkdirSync(x);
+  if (owner) fs.writeFileSync(path.join(runDir, 'owner'), `${owner}\n100:5000\n`);
+  fs.writeFileSync(path.join(bin, 'systemctl'), `#!/bin/sh\necho "$1" >> ${root}/calls\n[ "$1" != show ] || echo ActiveState=active\n[ "$1" != is-active ] || echo inactive\n`, { mode: 0o755 });
+  const r = spawnSync('/bin/sh', ['-c', host.endScript(workDir, 1, { runDir, keyDir, stage: path.join(root, 'stage') })], { env: { ...process.env, PATH: `${bin}:${process.env.PATH}` }, encoding: 'utf8' });
+  const calls = fs.existsSync(path.join(root, 'calls')) ? fs.readFileSync(path.join(root, 'calls'), 'utf8') : '';
+  return { status: r.status, stopped: /^stop$/m.test(calls), key: fs.existsSync(keyDir), owner: fs.existsSync(path.join(runDir, 'owner')) };
+}
+
+test('endScript stops its own sensor and frees the machine', () => {
+  const d = fs.realpathSync(tmp());
+  assert.deepEqual(endOn(d, d), { status: 0, stopped: true, key: false, owner: false });
+  // A start that failed before its claim: as before.
+  assert.deepEqual(endOn(d), { status: 0, stopped: true, key: false, owner: false });
+  assert.equal(host.readUnitState(d, undefined, 'unit.final').active, true);
+});
+
+test('endScript leaves the sensor of another job alone and does not call it its own', () => {
+  const d = fs.realpathSync(tmp());
+  assert.deepEqual(endOn(d, '/r2/_temp/armo-sensor-b'), { status: 0, stopped: false, key: true, owner: true });
+  assert.equal(host.readUnitState(d, undefined, 'unit.final').active, false);
 });

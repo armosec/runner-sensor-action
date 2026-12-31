@@ -12,6 +12,8 @@ const pod = require('../src/pod');
 const h = require('./helpers');
 
 const POD = 'arc-dind-abcde-runner-x1y2z';
+const HEX = '0123456789abcdef';
+const WORK = `armo-sensor-${HEX}`; // the work folder of the job
 const DIND_OS = 'Alpine Linux v3.25 (containerized)';
 const linux = { skip: process.platform !== 'linux' && 'needs GNU or busybox tools' };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -136,7 +138,7 @@ test('supervisor: an agent that always fails ends as failed; a clean exit is not
 
 // A dind daemon: podScript "runs" when the container starts.
 function dind(env, { onStart, name = POD, state = { Running: true }, extra } = {}) {
-  const work = path.join(env.RUNNER_TEMP, 'armo-sensor');
+  const work = path.join(env.RUNNER_TEMP, WORK);
   let started = false;
   let id = '';
   return h.fakeEngine(Object.assign({
@@ -173,7 +175,7 @@ function dns(found) {
 
 const deps = (env, api, extra) => Object.assign({
   env, api, fetchImpl: h.fakeFetch(), facts: { platform: 'linux' }, dockerSocket: () => '/var/run/docker.sock', inContainer: () => false,
-  hostname: () => POD, clusterDns: dns(false), mountNamespace: () => '4026532567', exec: h.fakeExec({ sudo: false }),
+  hostname: () => POD, clusterDns: dns(false), mountNamespace: () => '4026532567', randomHex: HEX, exec: h.fakeExec({ sudo: false }),
 }, extra);
 
 test('ARC dind pod: the sensor starts through the pod\'s Docker, scoped to the runner container; post stops it', async () => {
@@ -182,7 +184,7 @@ test('ARC dind pod: the sensor starts through the pod\'s Docker, scoped to the r
   const res = await runMain(deps(env, api));
   assert.equal(res.ready, true);
   assert.equal(h.readKv(env.GITHUB_OUTPUT).status, 'protected');
-  const work = path.join(env.RUNNER_TEMP, 'armo-sensor');
+  const work = path.join(env.RUNNER_TEMP, WORK);
   const body = api.calls.find((c) => c.path.startsWith('/containers/create')).opts.json;
   assert.equal(body.Entrypoint[0], '/armo-host/lib/ld-musl-x86_64.so.1');
   assert.equal(body.Cmd.at(-1), path.join(work, 'start.sh'));
@@ -191,6 +193,17 @@ test('ARC dind pod: the sensor starts through the pod\'s Docker, scoped to the r
 
   const p = await runPost({ env: h.postEnv(env), api, fetchImpl: h.fakeFetch(), hostname: () => POD });
   assert.equal(p.sensor.state, 'running');
+  assert.ok(api.calls.some((c) => c.path === '/containers/armo-sensor/kill?signal=SIGTERM'));
+});
+
+test('ARC dind pod: the sensor stops also when the work folder cannot be made again', async () => {
+  const env = podEnv();
+  const api = dind(env);
+  await runMain(deps(env, api));
+  fs.rmSync(env.RUNNER_TEMP, { recursive: true });
+  fs.writeFileSync(env.RUNNER_TEMP, '');
+  const p = await runPost({ env: h.postEnv(env), api, fetchImpl: h.fakeFetch(), hostname: () => POD });
+  assert.equal(p.sent, true);
   assert.ok(api.calls.some((c) => c.path === '/containers/armo-sensor/kill?signal=SIGTERM'));
 });
 
@@ -213,7 +226,7 @@ test('ARC dind pod, container: job: the work folder is the daemon\'s path', asyn
   const res = await runMain(deps(env, api, { inContainer: () => true, hostname: () => '0123456789ab' }));
   assert.equal(res.ready, true);
   const body = api.calls.find((c) => c.path.startsWith('/containers/create')).opts.json;
-  assert.equal(body.Cmd.at(-1), '/home/runner/work/_temp/armo-sensor/start.sh');
+  assert.equal(body.Cmd.at(-1), `/home/runner/work/_temp/${WORK}/start.sh`);
   const p = await runPost({ env: h.postEnv(env), api, fetchImpl: h.fakeFetch(), dockerSocket: () => '/s', hostname: () => '0123456789ab' });
   assert.equal(p.sensor.state, 'running');
 });
@@ -285,7 +298,7 @@ test('ARC dind pod, a sensor without pod mode: never started, the key is deleted
   await runMain(deps(env, api));
   assert.equal(h.readKv(env.GITHUB_OUTPUT).status, 'not-protected');
   assert.equal(api.calls.some((c) => c.path.endsWith('/start')), false);
-  assert.equal(fs.existsSync(path.join(env.RUNNER_TEMP, 'armo-sensor', 'key')), false);
+  assert.equal(fs.existsSync(path.join(env.RUNNER_TEMP, WORK, 'key')), false);
 });
 
 test('post: a job step removed the sensor container: monitoring ended early, not running', async () => {

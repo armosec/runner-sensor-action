@@ -18,6 +18,7 @@ if (require.main === module) {
 
 const fs = require('node:fs');
 const os = require('node:os');
+const path = require('node:path');
 const gh = require('./gh');
 const identity = require('./identity');
 const report = require('./report');
@@ -153,15 +154,27 @@ async function runPost(deps) {
         runner = host.sudoRunner(d.exec);
       }
       if (runner) {
+        // A job step can delete the temp folder: the end script and its answers need it.
+        try {
+          fs.mkdirSync(workDir, { recursive: true });
+        } catch (err) {
+          // A pod stops its sensor without the folder; the end script reports the failure.
+        }
         const endMs = Math.min((FLUSH_WAIT_SEC + 5) * 1000, left());
-        const ran = runner.finish
-          ? await runner.finish(endMs)
-          : await runner.runScript(host.writeScript(workDir, 'end.sh', host.endScript(hostDir, FLUSH_WAIT_SEC)), endMs);
+        let ran;
+        try {
+          ran = runner.finish
+            ? await runner.finish(endMs)
+            : await runner.runScript(host.writeScript(workDir, 'end.sh', host.endScript(hostDir, FLUSH_WAIT_SEC)), endMs);
+        } catch (err) {
+          ran = { ok: false, detail: (err && err.code) || 'the work folder cannot be written' };
+        }
         const end = host.readEndResult(workDir, d.fsx);
         // The mirror's unit state can be up to 2 s old. The end script read
         // the unit again right before the stop: a sensor that crashed in the
         // last seconds of the job is not reported as running.
-        if (ran.ok && s.state === 'running') {
+        // It is the only reading when the job deleted the temp folder.
+        if (ran.ok && (s.state === 'running' || !found.unit)) {
           const fresh = host.readUnitState(workDir, d.fsx, 'unit.final');
           // activating or deactivating: inside an automatic restart, not a
           // final stop, so it still ran; the reading adds a late restart.
@@ -178,6 +191,15 @@ async function runPost(deps) {
         else if (end && !end.exited) gh.warning('ARMO: the sensor did not exit within 5 s of the job-end signal. The last events can be lost.');
       } else {
         gh.warning(`ARMO: the job-end signal was not sent (${why}).`);
+      }
+    }
+    // Nothing stays on a self-hosted machine. In a `container:` job this step is
+    // root, and the runner itself could not delete the folder later.
+    if (path.basename(workDir).startsWith('armo-sensor-')) {
+      try {
+        fs.rmSync(workDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+      } catch (err) {
+        // The next start on this machine removes it (host.js).
       }
     }
   }

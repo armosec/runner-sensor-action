@@ -9,6 +9,7 @@
 // A small mirror unit copies the unit state and the agent's status file into
 // the work folder, so the action reads the same files on both job types.
 
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
@@ -70,11 +71,12 @@ const PIN = 'cd -P -- "$D" 2>/dev/null && [ "$(pwd -P)" = "$D" ]';
 // after root moved it out of reach of the job).
 // Exit 3: a package file is not what the action unpacked. Exit 4: the work
 // folder moved. Exit 5: see refuseNodeLines (only with `refuseNode`). Exit 6:
-// see refuseHostAgentLines (only with `refuseHostAgent`).
+// see refuseHostAgentLines (only with `refuseHostAgent`). Exit 8: see claimLines.
 function startScript(hd, binSha, { refuseNode = false, refuseHostAgent = false } = {}) {
   return [
     ...(refuseNode ? refuseNodeLines() : []),
     ...(refuseHostAgent ? refuseHostAgentLines() : []),
+    ...claimLines(hd),
     ...installLines(hd, binSha, {
       files: ['key', 'agent.env', 'mirror.sh'],
       // An earlier start in the same job: stop it before its files go. Only
@@ -84,6 +86,7 @@ function startScript(hd, binSha, { refuseNode = false, refuseHostAgent = false }
         `  systemctl stop ${UNIT} ${MIRROR_UNIT} 2>/dev/null || true`,
         `  systemctl reset-failed ${UNIT} ${MIRROR_UNIT} 2>/dev/null || true`,
         'fi',
+        OLD_FOLDERS,
       ],
     }),
     ...UNIT_LINES,
@@ -114,6 +117,45 @@ function refuseHostAgentLines(root = '') {
     'done',
   ];
 }
+
+// Runs the rest of the script under a lock, so a start never runs during another
+// start or during a job end (its last flush takes up to 5 s). Without flock it runs
+// without the lock.
+function lockLines(runDir, waitSec) {
+  return [
+    `install -d -m 0700 ${runDir}`,
+    `if true > ${runDir}/lock; then exec 9> ${runDir}/lock; flock -w ${waitSec} 9 2>/dev/null || true; fi`,
+  ];
+}
+
+// One machine has one sensor, and it belongs to one job. The file `owner` in the run
+// folder names that job: its work folder, then the runner processes that ran when it
+// started ("pid:start time", one per line). Ends the script with exit 8 when the owner
+// is a job of another runner and one of these processes still runs: a start would stop
+// that job's sensor. An owner with no such process was killed: its sensor is replaced.
+// The list has the processes of all runners, because a `container:` job cannot tell
+// which one is its own. So after a kill, a job that already ran then delays the new start.
+// An owner with the same temp folder is an earlier job of this runner, or this job.
+function claimLines(hd, { proc = '/proc', runDir = RUN_DIR } = {}) {
+  const owner = `${runDir}/owner`;
+  return [
+    `D=${shq(hd)}`,
+    ...lockLines(runDir, 10),
+    // Fields 3 and 22 of stat: the state and the start time. Z: dead, and nobody reaped it.
+    `w=$(for c in $(grep -lxF Runner.Worker ${proc}/[0-9]*/comm 2>/dev/null); do p=\${c%/comm}; s=$(cut -d' ' -f3,22 "$p/stat" 2>/dev/null) || continue; case "$s" in Z*|'') ;; *) echo "\${p##*/}:\${s#* }" ;; esac; done)`,
+    `o=$(head -n 1 ${owner} 2>/dev/null) || o=`,
+    'if [ -n "$o" ] && [ "${o%/*}" != "${D%/*}" ]; then',
+    `  for x in $w; do if grep -qxF "$x" ${owner}; then echo "the sensor of another job runs on this machine" >&2; exit 8; fi; done`,
+    'fi',
+    `printf '%s\\n' "$D" $w > ${owner}`,
+  ];
+}
+
+// Removes the work folders of earlier jobs next to $D. A `container:` job that was
+// killed leaves one that belongs to root, and the runner cannot delete it. rm never
+// follows a link, and cd -P goes to the real parent: a plain `cd ..` in dash goes by
+// the path name, which job code can change.
+const OLD_FOLDERS = '( cd -P .. && for f in armo-sensor armo-sensor-*; do [ "$f" = "${D##*/}" ] || rm -rf -- "$f"; done ) || true';
 
 // The part of the start that a host and a runner pod (src/pod.js) share: check
 // the package files, install them, and put the key in a root-only folder.
@@ -267,8 +309,9 @@ function mirrorScript(opts = {}) {
 // and never restarts a stopped unit), a wait of up to waitSec for the last
 // flush, then the key and any staging folder of a killed start are deleted
 // and both units stopped. Idempotent: it also runs after a start that failed
-// half way.
-function endScript(hd, waitSec) {
+// half way. When the machine's sensor belongs to another job (claimLines), it
+// leaves it alone and writes that this job has none.
+function endScript(hd, waitSec, { runDir = RUN_DIR, keyDir = KEY_DIR, stage = RUN_STAGE } = {}) {
   const tenths = Math.max(1, Math.round(waitSec * 10));
   // Active, or still flushing after the stop request.
   const busy = `case "$(systemctl is-active ${UNIT} 2>/dev/null)" in active|activating|deactivating|reloading) true ;; *) false ;; esac`;
@@ -277,14 +320,17 @@ function endScript(hd, waitSec) {
     PUT,
     // Relative names in the pinned work folder; a moved folder only skips this.
     `if ${PIN}; then rm -f key agent.env; fi`,
+    ...lockLines(runDir, 3),
+    `if [ -f ${runDir}/owner ] && [ "$(head -n 1 ${runDir}/owner)" != "$D" ]; then echo ActiveState=inactive | put unit.final; exit 0; fi`,
     // Before the stop request, so the reading shows the unit as the job left it.
     `if s=$(${UNIT_SHOW}) && [ -n "$s" ]; then ${UNIT_PUT('unit.final')}; fi`,
     `systemctl stop --no-block ${UNIT} 2>/dev/null || true`,
     'i=0',
     `while ${busy} && [ "$i" -lt ${tenths} ]; do sleep 0.1; i=$((i+1)); done`,
     `if ${busy}; then echo timeout | put end.result; else echo "exited $i" | put end.result; fi`,
-    `rm -rf ${KEY_DIR} ${RUN_STAGE}.*`,
+    `rm -rf ${keyDir} ${stage}.*`,
     `systemctl stop --no-block ${UNIT} ${MIRROR_UNIT} 2>/dev/null || true`,
+    `rm -f ${runDir}/owner`,
     '',
   ].join('\n');
 }
@@ -416,15 +462,15 @@ function stopwatch(now) {
 
 // Creates the launcher container (it does not start it).
 // Returns { ok, times } or { ok: false, ran: false, detail, times }.
-async function createLauncher(api, body, end, now) {
+async function createLauncher(api, name, body, end, now) {
   const clock = now || Date.now;
   const left = () => Math.max(1000, end - clock());
   const sw = stopwatch(now);
-  await api.request('DELETE', `/containers/${LAUNCHER}?force=1`, { timeoutMs: left() }).catch(() => {});
+  await api.request('DELETE', `/containers/${name}?force=1`, { timeoutMs: left() }).catch(() => {});
   sw.lap('delete');
   let created;
   try {
-    created = await api.request('POST', `/containers/create?name=${LAUNCHER}`, { json: body, timeoutMs: left() });
+    created = await api.request('POST', `/containers/create?name=${name}`, { json: body, timeoutMs: left() });
   } catch (err) {
     return { ok: false, ran: false, detail: (err && err.code) || 'launcher error', times: sw.times };
   }
@@ -433,14 +479,14 @@ async function createLauncher(api, body, end, now) {
   return { ok: true, times: sw.times };
 }
 
-async function runLauncher(api, body, end, now) {
-  const created = await createLauncher(api, body, end, now);
+async function runLauncher(api, name, body, end, now) {
+  const created = await createLauncher(api, name, body, end, now);
   if (!created.ok) return created;
-  return runCreated(api, end, now, created.times);
+  return runCreated(api, name, end, now, created.times);
 }
 
 // Starts the created launcher, waits for it, removes it.
-async function runCreated(api, end, now, createTimes) {
+async function runCreated(api, name, end, now, createTimes) {
   const clock = now || Date.now;
   const left = () => Math.max(1000, end - clock());
   const sw = stopwatch(now);
@@ -449,20 +495,20 @@ async function runCreated(api, end, now, createTimes) {
   const lap = (n) => sw.lap(n);
   const done = (r) => Object.assign(r, { times });
   try {
-    const started = await api.request('POST', `/containers/${LAUNCHER}/start`, { timeoutMs: left() });
+    const started = await api.request('POST', `/containers/${name}/start`, { timeoutMs: left() });
     lap('start');
     if (started.status !== 204) return done({ ok: false, ran: false, detail: `start: ${apiError(started)}` });
-    const waited = await api.request('POST', `/containers/${LAUNCHER}/wait`, { timeoutMs: left() });
+    const waited = await api.request('POST', `/containers/${name}/wait`, { timeoutMs: left() });
     lap('wait');
     const code = waited.status === 200 ? JSON.parse(waited.body.toString('utf8')).StatusCode : -1;
     if (code === 0) return done({ ok: true });
-    const logs = await api.request('GET', `/containers/${LAUNCHER}/logs?stdout=1&stderr=1&tail=5`, { timeoutMs: left() }).catch(() => undefined);
+    const logs = await api.request('GET', `/containers/${name}/logs?stdout=1&stderr=1&tail=5`, { timeoutMs: left() }).catch(() => undefined);
     const text = logs && logs.status === 200 ? logs.body.toString('utf8').replace(/[^\x20-\x7e\n]/g, '') : '';
     return done({ ok: false, ran: code !== 126 && code !== 127, code, detail: `exit ${code}${text ? `: ${lastLine(text)}` : ''}` });
   } catch (err) {
     return done({ ok: false, ran: true, detail: (err && err.code) || 'launcher error' });
   } finally {
-    await api.request('DELETE', `/containers/${LAUNCHER}?force=1`, { timeoutMs: 5000 }).catch(() => {});
+    await api.request('DELETE', `/containers/${name}?force=1`, { timeoutMs: 5000 }).catch(() => {});
     lap('cleanup');
   }
 }
@@ -480,6 +526,9 @@ function describeAttempt(a) {
 }
 
 function launcherRunner(api, { image, hostDir, workDir, arch, now }) {
+  // One name per runner (its temp folder on the host): several runners can use the
+  // same Docker, and the next job of a runner removes a launcher that it left.
+  const name = `${LAUNCHER}-${crypto.createHash('sha256').update(path.dirname(hostDir)).digest('hex').slice(0, 12)}`;
   return {
     kind: 'launcher',
     hostDir,
@@ -492,7 +541,7 @@ function launcherRunner(api, { image, hostDir, workDir, arch, now }) {
     prepare(scriptPath, timeoutMs) {
       const end = (now || Date.now)() + timeoutMs;
       const hostScript = hostDir + scriptPath.slice(workDir.length);
-      this.prepared = { scriptPath, created: createLauncher(api, launcherBody(image, hostScript, arch, true), end, now) };
+      this.prepared = { scriptPath, created: createLauncher(api, name, launcherBody(image, hostScript, arch, true), end, now) };
     },
     // Removes an early-created launcher that will not be started (the main
     // step ended before the start). Best effort; the post step also removes it.
@@ -501,7 +550,7 @@ function launcherRunner(api, { image, hostDir, workDir, arch, now }) {
       this.prepared = undefined;
       if (!prepared) return;
       await prepared.created.catch(() => undefined);
-      await api.request('DELETE', `/containers/${LAUNCHER}?force=1`, { timeoutMs: 5000 }).catch(() => {});
+      await api.request('DELETE', `/containers/${name}?force=1`, { timeoutMs: 5000 }).catch(() => {});
     },
     // Both ways share one deadline. The second way (the image's own nsenter)
     // runs only when the first surely did not run the script, so a script
@@ -514,14 +563,14 @@ function launcherRunner(api, { image, hostDir, workDir, arch, now }) {
       this.prepared = undefined;
       if (prepared) {
         const created = await prepared.created;
-        firstResult = created.ok ? await runCreated(api, end, now, created.times) : created;
+        firstResult = created.ok ? await runCreated(api, name, end, now, created.times) : created;
         firstResult.early = true;
       } else {
-        firstResult = await runLauncher(api, launcherBody(image, hostScript, arch, true), end, now);
+        firstResult = await runLauncher(api, name, launcherBody(image, hostScript, arch, true), end, now);
       }
       const first = Object.assign(firstResult, { way: 'host-nsenter' });
       if (first.ok || first.ran) return Object.assign({}, first, { attempts: [first] });
-      const second = Object.assign(await runLauncher(api, launcherBody(image, hostScript, arch, false), end, now), { way: 'image-nsenter' });
+      const second = Object.assign(await runLauncher(api, name, launcherBody(image, hostScript, arch, false), end, now), { way: 'image-nsenter' });
       const attempts = [first, second];
       return second.ok
         ? Object.assign({}, second, { attempts })
@@ -638,7 +687,8 @@ module.exports = {
   shq,
   envFile,
   startScript,
-  refuseNodeLines, refuseHostAgentLines,
+  refuseNodeLines, refuseHostAgentLines, claimLines,
+  OLD_FOLDERS,
   mirrorScript,
   endScript,
   writeWorkFiles,

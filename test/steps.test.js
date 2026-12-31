@@ -354,6 +354,17 @@ test('post: a job that deleted the temp folder still gets its job end: sensor st
   assert.equal(f.posts()[1].body.entries[0].sensor.state, 'running');
 });
 
+test('post: the work folder cannot be made again: the report is still sent', async () => {
+  const env = pkgEnv();
+  const f = fakeFetch([200]);
+  const exec = plainHost(env);
+  await runMain(deps(env, f, { exec }));
+  fs.rmSync(env.RUNNER_TEMP, { recursive: true });
+  fs.writeFileSync(env.RUNNER_TEMP, '');
+  const p = await runPost({ env: postEnv(env), fetchImpl: f, exec });
+  assert.equal(p.sent, true);
+});
+
 test('container without the Docker socket (ubuntu-slim shape): skipped-unsupported', async () => {
   const f = fakeFetch([200]);
   const r = await runMain(deps(pkgEnv(), f, { dockerSocket: () => '', inContainer: () => true }));

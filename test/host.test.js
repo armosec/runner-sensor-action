@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { spawnSync } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 const host = require('../src/host');
 const { fakeEngine, hostWrites, json } = require('./helpers');
 
@@ -302,17 +302,19 @@ test('launcherRunner: discard removes an early-created launcher', async () => {
   assert.ok(api.calls.at(-1).method === 'DELETE' && api.calls.at(-1).path.startsWith('/containers/armo-sensor-launch'));
 });
 
-test('launcherRunner: a job never touches the launcher of another job on the same Docker', async () => {
-  const namesOf = async (workDir) => {
+test('launcherRunner: one name per runner: it removes its own leftover, never the launcher of another runner', async () => {
+  const nameOf = async (hostDir) => {
     const api = fakeEngine();
-    const r = host.launcherRunner(api, { image: 'i', hostDir: '/h', workDir, arch: 'x64' });
-    await r.runScript(`${workDir}/start.sh`, 5000);
-    return new Set(api.calls.map((c) => c.path.match(/armo-sensor-launch[a-z0-9-]*/)[0]));
+    const r = host.launcherRunner(api, { image: 'i', hostDir, workDir: '/w/_temp/armo-sensor-a', arch: 'x64' });
+    await r.runScript('/w/_temp/armo-sensor-a/start.sh', 5000);
+    const names = new Set(api.calls.map((c) => c.path.match(/armo-sensor-launch[a-z0-9-]*/)[0]));
+    assert.equal(names.size, 1);
+    return [...names][0];
   };
-  const a = await namesOf('/w/armo-sensor-aaaa');
-  const b = await namesOf('/w/armo-sensor-bbbb');
-  assert.deepEqual([...a], ['armo-sensor-launch-aaaa']);
-  assert.deepEqual([...b], ['armo-sensor-launch-bbbb']);
+  const first = await nameOf('/r1/_temp/armo-sensor-a');
+  assert.match(first, /^armo-sensor-launch-[0-9a-f]{12}$/);
+  assert.equal(await nameOf('/r1/_temp/armo-sensor-b'), first);
+  assert.notEqual(await nameOf('/r2/_temp/armo-sensor-c'), first);
 });
 
 test('startScript: no shell arithmetic after the units start; readStartTimes computes the parts', () => {
@@ -435,13 +437,13 @@ test('startScript on a machine with the ARMO host agent: exit 6 before anything 
 });
 
 // Runs the claim of the start script on a fake /proc. workers: { pid: start time }.
-function claim(runDir, workDir, workers) {
+function claim(runDir, workDir, workers, state = 'S') {
   const proc = fs.mkdtempSync(path.join(os.tmpdir(), 'proc-'));
   for (const [pid, start] of Object.entries(Object.assign({ 1: undefined }, workers))) {
     fs.mkdirSync(path.join(proc, pid));
     const comm = start === undefined ? 'systemd' : 'Runner.Worker';
     fs.writeFileSync(path.join(proc, pid, 'comm'), `${comm}\n`);
-    fs.writeFileSync(path.join(proc, pid, 'stat'), `${pid} (${comm}) S ${'0 '.repeat(18)}${start || 1} 0 0\n`);
+    fs.writeFileSync(path.join(proc, pid, 'stat'), `${pid} (${comm}) ${state} ${'0 '.repeat(18)}${start || 1} 0 0\n`);
   }
   const r = spawnSync('/bin/sh', ['-c', `set -e\n${host.claimLines(workDir, { proc, runDir }).join('\n')}\nexit 0`], { encoding: 'utf8' });
   const owner = path.join(runDir, 'owner');
@@ -463,6 +465,21 @@ test('claim: the sensor of a killed runner is taken, also when its process numbe
     claim(run, '/r1/_temp/armo-sensor-a', { 100: 5000 });
     assert.deepEqual(claim(run, '/r2/_temp/armo-sensor-b', workers), { status: 0, stderr: '', owner: '/r2/_temp/armo-sensor-b' });
   }
+});
+
+test('claim: a dead runner process that nobody reaped (a zombie) does not count as running', () => {
+  const run = path.join(tmp(), 'run');
+  claim(run, '/r1/_temp/armo-sensor-a', { 100: 5000 });
+  assert.equal(claim(run, '/r2/_temp/armo-sensor-b', { 100: 5000 }, 'Z').owner, '/r2/_temp/armo-sensor-b');
+});
+
+test('claim: it waits for a start or a job end that holds the lock', { skip: process.platform !== 'linux' && 'needs flock' }, async () => {
+  const run = path.join(tmp(), 'run');
+  fs.mkdirSync(run);
+  const holder = spawn('flock', [path.join(run, 'lock'), 'sh', '-c', 'echo held; sleep 1; echo end >> "$0"', path.join(run, 'log')]);
+  await new Promise((resolve) => holder.stdout.once('data', resolve));
+  assert.equal(claim(run, '/r1/_temp/armo-sensor-a', { 100: 5000 }).status, 0);
+  assert.equal(fs.readFileSync(path.join(run, 'log'), 'utf8'), 'end\n');
 });
 
 test('claim: the same runner always takes its own earlier sensor (it runs one job at a time)', () => {
@@ -491,6 +508,16 @@ test('startScript removes the work folders that earlier jobs left as root, and o
   assert.deepEqual(fs.readdirSync(temp).sort(), ['armo-sensor-new', 'other']);
   assert.ok(fs.existsSync(path.join(outside, 'keep')));
   assert.ok(host.startScript(d).includes(host.OLD_FOLDERS));
+});
+
+test('startScript: a temp folder that the job swaps for a link does not lead root to another folder', () => {
+  const root = fs.realpathSync(tmp());
+  for (const d of ['_temp/armo-sensor-new', '_temp/armo-sensor-old', 'other/armo-sensor-live']) fs.mkdirSync(path.join(root, d), { recursive: true });
+  const d = path.join(root, '_temp/armo-sensor-new');
+  const r = spawnSync('/bin/sh', ['-c', `D=${host.shq(d)}\ncd -P -- "$D"\nmv ${root}/_temp ${root}/moved\nln -s ${root}/other ${root}/_temp\n${host.OLD_FOLDERS}`], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(fs.readdirSync(path.join(root, 'other')), ['armo-sensor-live']);
+  assert.deepEqual(fs.readdirSync(path.join(root, 'moved')), ['armo-sensor-new']);
 });
 
 // Runs the end script with a stub systemctl. Returns its calls and what stays.

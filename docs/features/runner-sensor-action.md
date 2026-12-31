@@ -93,13 +93,13 @@ moment (process number and start time) into `/run/armo/runner-sensor/owner`.
 | The owner file names | The start script |
 |---|---|
 | Nobody | Claims the machine and starts the sensor |
-| A job of another runner, and one of its processes still runs | Exit 8, nothing is changed. The job is `not-protected`, and the message says that another job runs. The first job keeps its sensor |
-| A job of another runner, and none of its processes runs (the runner was killed) | Stops the old sensor and starts a new one |
+| A job of another runner, and one of these processes still runs | Exit 8, nothing is changed. The job is `not-protected`, and the message says that another job runs. The first job keeps its sensor |
+| A job of another runner, and none of these processes runs, or only as a zombie (the runner was killed) | Stops the old sensor and starts a new one |
 | The same temp folder: an earlier job of this runner, or this job | Stops the old sensor and starts a new one |
 
 The end script stops only the sensor that its own job owns, then removes the owner file. The start and the end
 run under one lock (`flock`), so a start waits for the last flush of a job that ends. The launcher container
-has a name per job, because the jobs of several runners can use the same Docker.
+has a name per runner, because several runners can use the same Docker.
 
 ## The package
 
@@ -243,7 +243,9 @@ A pod whose work folder is not at the same path in both containers is not monito
   sensor sees the whole machine: an incident from its steps can name the monitored job.
 - All jobs of such a machine need a version of the action with the claim. An older version still stops the sensor
   of another job.
-- After a killed runner, the sensor and the key stay until the next job with the step, or a reboot.
+- After a killed runner, the sensor and the key stay until a later job replaces them, or a reboot. The owner file
+  lists the processes of all runners, so a job of another runner that was already there at the claim must end
+  first. Until then, new jobs of the other runners are `not-protected`.
 - Job code with sudo, or with a Docker socket (a `container:` job or a dind pod), is root on the host or in the pod. It
   can read the key and stop the sensor. Use the limited agent key.
 

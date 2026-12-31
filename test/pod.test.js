@@ -196,6 +196,17 @@ test('ARC dind pod: the sensor starts through the pod\'s Docker, scoped to the r
   assert.ok(api.calls.some((c) => c.path === '/containers/armo-sensor/kill?signal=SIGTERM'));
 });
 
+test('ARC dind pod: the sensor stops also when the work folder cannot be made again', async () => {
+  const env = podEnv();
+  const api = dind(env);
+  await runMain(deps(env, api));
+  fs.rmSync(env.RUNNER_TEMP, { recursive: true });
+  fs.writeFileSync(env.RUNNER_TEMP, '');
+  const p = await runPost({ env: h.postEnv(env), api, fetchImpl: h.fakeFetch(), hostname: () => POD });
+  assert.equal(p.sent, true);
+  assert.ok(api.calls.some((c) => c.path === '/containers/armo-sensor/kill?signal=SIGTERM'));
+});
+
 test('ARC dind pod: the environment file names the runner container\'s mount namespace', async () => {
   const env = podEnv();
   let text = '';

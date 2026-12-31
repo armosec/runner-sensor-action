@@ -9,6 +9,7 @@
 // A small mirror unit copies the unit state and the agent's status file into
 // the work folder, so the action reads the same files on both job types.
 
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
@@ -132,13 +133,16 @@ function lockLines(runDir, waitSec) {
 // started ("pid:start time", one per line). Ends the script with exit 8 when the owner
 // is a job of another runner and one of these processes still runs: a start would stop
 // that job's sensor. An owner with no such process was killed: its sensor is replaced.
+// The list has the processes of all runners, because a `container:` job cannot tell
+// which one is its own. So after a kill, a job that already ran then delays the new start.
 // An owner with the same temp folder is an earlier job of this runner, or this job.
 function claimLines(hd, { proc = '/proc', runDir = RUN_DIR } = {}) {
   const owner = `${runDir}/owner`;
   return [
     `D=${shq(hd)}`,
     ...lockLines(runDir, 10),
-    `w=$(for c in $(grep -lxF Runner.Worker ${proc}/[0-9]*/comm 2>/dev/null); do p=\${c%/comm}; echo "\${p##*/}:$(cut -d' ' -f22 "$p/stat" 2>/dev/null)"; done)`,
+    // Fields 3 and 22 of stat: the state and the start time. Z: dead, and nobody reaped it.
+    `w=$(for c in $(grep -lxF Runner.Worker ${proc}/[0-9]*/comm 2>/dev/null); do p=\${c%/comm}; s=$(cut -d' ' -f3,22 "$p/stat" 2>/dev/null) || continue; case "$s" in Z*|'') ;; *) echo "\${p##*/}:\${s#* }" ;; esac; done)`,
     `o=$(head -n 1 ${owner} 2>/dev/null) || o=`,
     'if [ -n "$o" ] && [ "${o%/*}" != "${D%/*}" ]; then',
     `  for x in $w; do if grep -qxF "$x" ${owner}; then echo "the sensor of another job runs on this machine" >&2; exit 8; fi; done`,
@@ -149,8 +153,9 @@ function claimLines(hd, { proc = '/proc', runDir = RUN_DIR } = {}) {
 
 // Removes the work folders of earlier jobs next to $D. A `container:` job that was
 // killed leaves one that belongs to root, and the runner cannot delete it. rm never
-// follows a link.
-const OLD_FOLDERS = '( cd .. && for f in armo-sensor armo-sensor-*; do [ "$f" = "${D##*/}" ] || rm -rf -- "$f"; done ) || true';
+// follows a link, and cd -P goes to the real parent: a plain `cd ..` in dash goes by
+// the path name, which job code can change.
+const OLD_FOLDERS = '( cd -P .. && for f in armo-sensor armo-sensor-*; do [ "$f" = "${D##*/}" ] || rm -rf -- "$f"; done ) || true';
 
 // The part of the start that a host and a runner pod (src/pod.js) share: check
 // the package files, install them, and put the key in a root-only folder.
@@ -521,8 +526,9 @@ function describeAttempt(a) {
 }
 
 function launcherRunner(api, { image, hostDir, workDir, arch, now }) {
-  // One name per job: jobs of several runners can use the same Docker.
-  const name = `${LAUNCHER}-${path.basename(workDir).replace(/^armo-sensor-/, '')}`;
+  // One name per runner (its temp folder on the host): several runners can use the
+  // same Docker, and the next job of a runner removes a launcher that it left.
+  const name = `${LAUNCHER}-${crypto.createHash('sha256').update(path.dirname(hostDir)).digest('hex').slice(0, 12)}`;
   return {
     kind: 'launcher',
     hostDir,

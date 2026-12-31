@@ -155,11 +155,20 @@ async function runPost(deps) {
       }
       if (runner) {
         // A job step can delete the temp folder: the end script and its answers need it.
-        fs.mkdirSync(workDir, { recursive: true });
+        try {
+          fs.mkdirSync(workDir, { recursive: true });
+        } catch (err) {
+          // A pod stops its sensor without the folder; the end script reports the failure.
+        }
         const endMs = Math.min((FLUSH_WAIT_SEC + 5) * 1000, left());
-        const ran = runner.finish
-          ? await runner.finish(endMs)
-          : await runner.runScript(host.writeScript(workDir, 'end.sh', host.endScript(hostDir, FLUSH_WAIT_SEC)), endMs);
+        let ran;
+        try {
+          ran = runner.finish
+            ? await runner.finish(endMs)
+            : await runner.runScript(host.writeScript(workDir, 'end.sh', host.endScript(hostDir, FLUSH_WAIT_SEC)), endMs);
+        } catch (err) {
+          ran = { ok: false, detail: (err && err.code) || 'the work folder cannot be written' };
+        }
         const end = host.readEndResult(workDir, d.fsx);
         // The mirror's unit state can be up to 2 s old. The end script read
         // the unit again right before the stop: a sensor that crashed in the
